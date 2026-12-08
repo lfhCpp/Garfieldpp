@@ -52,6 +52,7 @@
 #pragma link C++ class Garfield::ComponentNeBem3d;
 #pragma link C++ class Garfield::ComponentParallelPlate;
 #pragma link C++ class Garfield::ComponentPoisson2d;
+#pragma link C++ class Garfield::ComponentPoissonComsol3d;
 #pragma link C++ class Garfield::ComponentTcad2d;
 #pragma link C++ class Garfield::ComponentTcad3d;
 #pragma link C++ class Garfield::ComponentUser;

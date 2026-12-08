@@ -33,7 +33,7 @@ if(GARFIELD_WITH_CUDA)
   if(CMAKE_CUDA_COMPILER)
     enable_language(CUDA)
     cmake_policy(SET CMP0104 NEW)
-    if(NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "")
+    if(CMAKE_CUDA_ARCHITECTURES STREQUAL "")
       set(CMAKE_CUDA_ARCHITECTURES "native")
     endif()
     add_subdirectory(GPU)
@@ -210,6 +210,7 @@ add_library(Garfield SHARED
             Source/ComponentParallelPlate.cc
             Source/ComponentPoisson2d.cc
             Source/ComponentPoisson3d.cc
+            Source/ComponentPoissonComsol3d.cc
             Source/ComponentTcad2d.cc
             Source/ComponentTcad3d.cc
             Source/ComponentTcadBase.cc
@@ -325,6 +326,7 @@ Garfield/ComponentAnalyticField.hh
 Garfield/ComponentParallelPlate.hh
 Garfield/ComponentPoisson2d.hh
 Garfield/ComponentPoisson3d.hh
+Garfield/ComponentPoissonComsol3d.hh
 Garfield/GeometrySimple.hh
 Garfield/MediumPlastic.hh
 Garfield/Shaper.hh

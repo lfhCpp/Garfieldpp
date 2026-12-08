@@ -91,6 +91,60 @@ The implementation is opt-in and does not change transport models or
 non-Poisson field components. It does not move mesh generation or FEM
 assembly to the GPU.
 
+## Experimental dynamic solve on an imported COMSOL tet2 mesh
+
+This package also adds `Garfield::ComponentPoissonComsol3d`, an experimental
+path for dynamic space-charge corrections on imported COMSOL second-order
+tetrahedra (`tet2`). It keeps the imported node potential as the bias field,
+assembles a curved-Q2 tetrahedral stiffness matrix, deposits point charges in
+the gas, solves for the zero-bias perturbation, and adds that perturbation to
+the imported field. The same double-precision CPU/CUDA sparse solver backends
+are available:
+
+```cpp
+Garfield::ComponentPoissonComsol3d field;
+field.SetUseCudaSolver(true);  // Set before Initialise(); false selects CPU.
+field.SetTolerance(2.e-8);
+field.SetMaxIterations(80000);
+if (!field.Initialise("mesh.mphtxt", "dielectrics.dat", "wfield.txt", "mm")) {
+  return 1;
+}
+field.SetGas(&gas);
+field.AddCharge(x, y, z, chargeInElementaryCharges);
+if (!field.Solve()) return 2;
+```
+
+The current conductor rule treats volume domains with relative permittivity at
+or above a configurable threshold (default `1e8`) as fixed-potential
+conductors for the perturbation. Remaining mesh boundaries use the natural
+zero-normal-flux condition. This matches the audited reflective side planes of
+the supplied 1.5 mm periodic-cell mesh; it is not a general labeled-boundary
+or arbitrary periodic-node constraint system. Only `tet2` meshes are accepted
+by this importer. Confirm material-domain assignments, outer boundary
+conditions, and mesh convergence for each detector before using it for
+quantitative results.
+
+## Imported-mesh validation scope
+
+On the copied 921,341-node, 678,225-element F4MUSICSpace COMSOL mesh, a
+`100000 e` point deposit produced CPU/CUDA probe potential increments of
+`12.5093031713/12.5093031724 V`; the three sampled field-increment components
+agreed to roughly `1e-8 V/cm`. Fixed-node perturbations were exactly zero,
+clearing charge restored the imported bias field, and doubling the point
+charge doubled the response to solver precision. The CUDA PCG solve used
+`n=921341`, `nnz=17291511`, and reached a relative residual of
+`1.94361e-8` at a `2e-8` tolerance. A separate weak-form residual check gave
+relative residual `1.19e-7` for the imported zero-charge potential.
+
+A zero-charge transport baseline on the same mirror-periodic cell sampled 71
+x offsets across the complete 1.5 mm cell, with 32 microscopic electrons per
+offset, starting 1.5 mm above the central 75 um wire. All 2,272 tracks reached
+the anode in this sample. This is a transport baseline, not a mesh-convergence
+or detector-wide wire-transparency measurement. The mesh represents a local
+mirror-periodic cell, not the 63 mm finite-width detector. See the project
+reports for the exact setup and evidence. No high-rate time-dependent ion
+evolution or experimentally validated result is implied by this prototype.
+
 
 ## GitHub package note
 

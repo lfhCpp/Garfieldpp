@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -33,6 +34,12 @@ __global__ void Spmv(const int64_t* rowStart, const int* cols,
     sum += vals[k] * x[cols[k]];
   }
   y[row] = sum;
+}
+
+__global__ void ResidualFromProduct(const double* rhs, const double* ax,
+                                    double* residual, const size_t n) {
+  const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) residual[i] = rhs[i] - ax[i];
 }
 
 __global__ void DotPartial(const double* a, const double* b,
@@ -94,6 +101,7 @@ __global__ void UpdateDirection(double* p, const double* z,
 struct CudaSparsePcg::Impl {
   size_t n = 0;
   size_t nnz = 0;
+  bool hasSolution = false;
   size_t nBlocks = 0;
   int64_t* rowStart = nullptr;
   int* cols = nullptr;
@@ -156,6 +164,7 @@ bool CudaSparsePcg::Compute(const size_t n,
 
   m_impl->n = n;
   m_impl->nnz = vals.size();
+  m_impl->hasSolution = false;
   m_impl->nBlocks = (n + kBlockSize - 1) / kBlockSize;
   std::vector<int64_t> offsets(n + 1);
   for (size_t i = 0; i <= n; ++i) offsets[i] = rowStart[i];
@@ -217,22 +226,56 @@ bool CudaSparsePcg::Solve(const std::vector<double>& rhs,
     return false;
   }
   const size_t n = m_impl->n;
+  const bool useWarmStart = m_impl->hasSolution;
+  // If this solve fails, the partially updated vector must not be mistaken for
+  // a converged initial guess on a subsequent call.
+  m_impl->hasSolution = false;
   iterations = 0;
   relativeResidual = 0.;
   if (!Check(cudaMemcpy(m_impl->b, rhs.data(), n * sizeof(double),
                         cudaMemcpyHostToDevice), "copy rhs")) return false;
-  if (!Check(cudaMemset(m_impl->x, 0, n * sizeof(double)), "clear solution") ||
-      !Check(cudaMemcpy(m_impl->r, m_impl->b, n * sizeof(double),
-                        cudaMemcpyDeviceToDevice), "initialize residual")) {
-    return false;
-  }
 
   double bnorm2 = 0.;
   if (!m_impl->Dot(m_impl->b, m_impl->b, bnorm2)) return false;
   if (bnorm2 == 0.) {
+    if (!Check(cudaMemset(m_impl->x, 0, n * sizeof(double)), "clear zero solution")) return false;
     solution.assign(n, 0.);
+    m_impl->hasSolution = true;
     return true;
   }
+
+  double residual2 = bnorm2;
+  if (useWarmStart) {
+    // Reuse the previous solution, but recompute the residual for this RHS.
+    Spmv<<<m_impl->nBlocks, kBlockSize>>>(m_impl->rowStart, m_impl->cols,
+                                         m_impl->vals, m_impl->x, m_impl->q, n);
+    if (!Check(cudaGetLastError(), "launch warm-start residual SpMV")) return false;
+    ResidualFromProduct<<<m_impl->nBlocks, kBlockSize>>>(
+        m_impl->b, m_impl->q, m_impl->r, n);
+    if (!Check(cudaGetLastError(), "initialize warm-start residual") ||
+        !m_impl->Dot(m_impl->r, m_impl->r, residual2)) return false;
+  } else {
+    if (!Check(cudaMemset(m_impl->x, 0, n * sizeof(double)), "clear solution") ||
+        !Check(cudaMemcpy(m_impl->r, m_impl->b, n * sizeof(double),
+                          cudaMemcpyDeviceToDevice), "initialize residual")) {
+      return false;
+    }
+  }
+  if (!(residual2 >= 0.) || !std::isfinite(residual2)) return false;
+  const double target2 = tolerance * tolerance * bnorm2;
+  relativeResidual = std::sqrt(residual2 / bnorm2);
+  if (residual2 <= target2) {
+    solution.resize(n);
+    if (!Check(cudaMemcpy(solution.data(), m_impl->x, n * sizeof(double),
+                          cudaMemcpyDeviceToHost), "copy warm-start solution")) return false;
+    m_impl->hasSolution = true;
+    if (std::getenv("GARFIELD_CUDA_SOLVER_VERBOSE")) {
+      std::cout << "CudaSparsePcg::Solve: warm-start converged in 0 iterations; "
+                << "relative residual=" << relativeResidual << ".\n";
+    }
+    return true;
+  }
+
   ApplyJacobi<<<m_impl->nBlocks, kBlockSize>>>(m_impl->r, m_impl->diagonal,
                                                m_impl->z, n);
   if (!Check(cudaGetLastError(), "apply initial preconditioner") ||
@@ -242,10 +285,8 @@ bool CudaSparsePcg::Solve(const std::vector<double>& rhs,
   }
 
   double rz = 0.;
-  if (!m_impl->Dot(m_impl->r, m_impl->z, rz)) return false;
-  const double target2 = tolerance * tolerance * bnorm2;
-  double residual2 = bnorm2;
-  bool converged = residual2 <= target2;
+  if (!m_impl->Dot(m_impl->r, m_impl->z, rz) || !(rz > 0.) || !std::isfinite(rz)) return false;
+  bool converged = false;
   for (unsigned int iter = 0; iter < maxIterations && !converged; ++iter) {
     Spmv<<<m_impl->nBlocks, kBlockSize>>>(m_impl->rowStart, m_impl->cols,
                                          m_impl->vals, m_impl->p, m_impl->q, n);
@@ -288,8 +329,14 @@ bool CudaSparsePcg::Solve(const std::vector<double>& rhs,
   if (!converged) {
     std::cerr << "CudaSparsePcg::Solve: no convergence after " << iterations
               << " iterations; relative residual=" << relativeResidual << ".\n";
+    return false;
   }
-  return converged;
+  m_impl->hasSolution = true;
+  if (std::getenv("GARFIELD_CUDA_SOLVER_VERBOSE")) {
+    std::cout << "CudaSparsePcg::Solve: converged in " << iterations
+              << " iterations; relative residual=" << relativeResidual << ".\n";
+  }
+  return true;
 }
 
 }  // namespace LinAlg
