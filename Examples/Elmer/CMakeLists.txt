@@ -1,0 +1,4 @@
+add_subdirectory(lem)
+add_subdirectory(parallel_plate)
+add_subdirectory(rotation_symmetry_2d)
+add_subdirectory(wire2d)

@@ -1,0 +1,223 @@
+% Description of ComponentPoisson2d. Kept as a separate file until the
+% class is mature enough for a beta release; to be \input into (or merged
+% with) Components.tex afterwards.
+
+\section{Built-in two-dimensional Poisson solver}
+
+For two-dimensional structures, in particular cross-sections of
+semiconductor sensors, the class \texttt{ComponentPoisson2d} provides a
+built-in solution of the Poisson equation, without requiring an external
+field solver such as TCAD, Elmer or COMSOL. The class solves the
+\emph{linear} Poisson equation
+\[
+  -\nabla\cdot\left(\varepsilon\nabla\phi\right) = \rho,
+\]
+on a triangular mesh, with the space charge \(\rho\) given by the net
+concentration of (fully ionised) donors and acceptors. This corresponds
+to the ``fully depleted'' approximation: free carriers do not contribute
+to the space charge. In addition to the doping, a user-defined fixed
+space-charge density (\textit{e.\,g.} an ion cloud in a gas detector) and
+fixed sheet charges (\textit{e.\,g.} oxide charge at a
+\(\mathrm{Si}\)--\(\mathrm{SiO_2}\) interface) can be included.
+
+\texttt{ComponentPoisson2d} derives from \texttt{ComponentFieldMap}. The
+mesh and the solution are therefore handled by the same machinery as
+imported finite-element field maps, and the functions for evaluating the
+field and potential, the weighting potentials, and the mirror
+periodicities of the base class are available without further ado.
+
+\subsection{Describing the structure}
+
+The layout of the device is described by polygonal regions and by
+electrodes placed on straight-line segments.
+
+\begin{lstlisting}
+bool AddRegion(const std::vector<double>& xv, const std::vector<double>& yv,
+               Medium* medium, const std::string& label = "");
+\end{lstlisting}
+\begin{description}
+  \item[xv, yv] coordinates of the vertices of the polygon [cm],
+  \item[medium] pointer to the medium associated to the region; the medium
+  determines the relative permittivity and -- for semiconductors --
+  whether the doping-related space charge is applied,
+  \item[label] optional name of the region, used to address the region
+  when specifying the doping.
+\end{description}
+In case of overlaps, regions added later take precedence, so a structure
+can conveniently be built by first adding the bulk and then superimposing
+smaller details, such as an oxide layer. Polygon edges should be parallel
+to the \(x\)- or \(y\)-axis; other edges are approximated by a staircase.
+
+Electrodes impose the potential (Dirichlet boundary condition) along
+straight-line segments,
+\begin{lstlisting}
+bool AddElectrode(const double x0, const double y0, const double x1,
+                  const double y1, const double v, const std::string& label);
+\end{lstlisting}
+where \texttt{v} is the applied potential and segments sharing the same
+label form a single electrode. The label also identifies the weighting
+potential of the electrode, which is computed as part of the solution and
+can be used with a \texttt{Sensor} for signal simulation without further
+preparation. Region boundaries not covered by an electrode are treated as
+homogeneous Neumann boundaries (zero normal field). Heavily doped contact
+implants, which are quasi-neutral in reality, are best modelled as
+electrodes rather than as doping (see below).
+
+The extent of the active volume along \(z\), needed by the tracking
+classes, can be set using
+\begin{lstlisting}
+void SetRangeZ(const double zmin, const double zmax);
+\end{lstlisting}
+
+\subsection{Doping and space charge}
+
+A uniform doping concentration can be assigned to a region using
+\begin{lstlisting}
+bool SetDoping(const std::string& region, const double nd, const double na);
+\end{lstlisting}
+where \texttt{nd} and \texttt{na} are the donor and acceptor
+concentrations \(\left[\mathrm{cm}^{-3}\right]\). Gaussian implant
+profiles, \textit{e.\,g.} the gain layer of an LGAD, can be superimposed
+using
+\begin{lstlisting}
+void AddImplant(const double x0, const double y0, const double x1,
+                const double y1, const double peak, const double depth,
+                const double sigma, const double lateral = 0.8);
+\end{lstlisting}
+\begin{description}
+  \item[x0, y0, x1, y1] start and end point of the baseline segment [cm],
+  \item[peak] peak concentration \(\left[\mathrm{cm}^{-3}\right]\),
+  positive for donors, negative for acceptors,
+  \item[depth] depth of the peak with respect to the baseline [cm],
+  \item[sigma] vertical straggle [cm],
+  \item[lateral] lateral straggle, as fraction of the vertical one.
+\end{description}
+Alternatively (or in addition), the net doping concentration
+\(N_{\mathrm{D}} - N_{\mathrm{A}}\) can be given as a function of
+\(x\) and \(y\),
+\begin{lstlisting}
+void SetDopingProfile(std::function<double(double, double)> f);
+\end{lstlisting}
+Doping only contributes to the space charge in semiconductor regions.
+A fixed charge density (in any medium, including gases) can be set using
+\begin{lstlisting}
+void SetSpaceCharge(std::function<double(double, double)> f);
+\end{lstlisting}
+where \texttt{f} returns the charge density in elementary charges per
+\(\mathrm{cm}^{3}\) (positive for positive charge). Fixed sheet charges
+along axis-parallel segments, in elementary charges per
+\(\mathrm{cm}^{2}\), can be added using
+\begin{lstlisting}
+bool AddInterfaceCharge(const double x0, const double y0, const double x1,
+                        const double y1, const double q);
+\end{lstlisting}
+
+Since the model is linear, every ionised dopant contributes space charge,
+whether or not the corresponding volume would be depleted in reality.
+Including \textit{e.\,g.} a \(10^{19}\,\mathrm{cm}^{-3}\) contact implant
+as doping therefore produces unphysical potential bumps; such contacts
+should be represented by electrodes instead. \texttt{AddImplant} is meant
+for layers that are genuinely depleted at the operating voltage.
+
+\subsection{Initialisation and bias changes}
+
+After describing the structure, the mesh generation and the computation
+of the potential and of the weighting potentials are triggered by
+\begin{lstlisting}
+bool Initialise();
+\end{lstlisting}
+The potential is stored internally as the sum of the space-charge
+solution (with all electrodes grounded) and of the electrode weighting
+potentials scaled by the respective bias voltages. Changing a bias
+voltage after the initialisation is therefore inexpensive:
+\begin{lstlisting}
+bool SetVoltage(const std::string& label, const double v);
+bool Solve();
+\end{lstlisting}
+updates the solution by superposition, without a new linear solve. This
+makes bias-voltage scans essentially free.
+
+\subsection{Mesh granularity and solver settings}
+
+The mesh is refined towards electrode edges, implant baselines, and
+interface-charge segments. The target element sizes can be set using
+\begin{lstlisting}
+void SetMeshGranularity(const double hmin, const double hmax);
+\end{lstlisting}
+where \texttt{hmin} is the element size near the above features and
+\texttt{hmax} the element size in the bulk [cm]. By default,
+\texttt{hmax} is 1/50 of the largest extent of the structure and
+\texttt{hmin} is \(\texttt{hmax}/10\). As with any mesh-based field
+solver, it is prudent to verify that the quantities of interest are
+stable against a refinement of the mesh.
+
+The tolerance and the maximum number of iterations of the iterative
+solver can be adjusted using \texttt{SetTolerance} and
+\texttt{SetMaxIterations}.
+
+\subsection{Example}
+
+The following example computes the field in a cross-section of a
+(simplified) strip sensor with an LGAD-type gain layer.
+\begin{lstlisting}
+MediumSilicon si;
+
+ComponentPoisson2d cmp;
+// Sensor bulk (150 um thick, one 80 um wide strip cell).
+const double pitch = 80.e-4;
+const double d = 150.e-4;
+cmp.AddRegion({-0.5 * pitch, 0.5 * pitch, 0.5 * pitch, -0.5 * pitch},
+              {0., 0., d, d}, &si, "bulk");
+cmp.SetDoping("bulk", 0., 1.e12);
+// Backside electrode.
+cmp.AddElectrode(-0.5 * pitch, 0., 0.5 * pitch, 0., 120., "back");
+// Strip electrode (20 um wide).
+cmp.AddElectrode(-10.e-4, d, 10.e-4, d, 0., "strip");
+// p-type gain layer below the strip (LGAD-like).
+cmp.AddImplant(-10.e-4, d, 10.e-4, d, -5.e16, 1.e-4, 0.3e-4);
+// Mirror periodicity to continue the strip pattern.
+cmp.EnableMirrorPeriodicityX();
+
+cmp.Initialise();
+\end{lstlisting}
+The weighting potential of the strip is subsequently available as
+\begin{lstlisting}
+const double w = cmp.WeightingPotential(x, y, 0., "strip");
+\end{lstlisting}
+
+\subsection{Axisymmetric mode}
+
+For solids of revolution (drift tubes, azimuthally symmetric
+space-charge configurations), the solver can be switched to
+axisymmetric \((r, z)\) coordinates:
+\begin{lstlisting}
+void SetAxisymmetric(const bool on = true);
+\end{lstlisting}
+The geometry is then interpreted as the \((r, z)\) half-plane of a
+solid of revolution: the first coordinate of \texttt{AddRegion},
+\texttt{AddElectrode} etc.\ is the radius (\(r \geq 0\)), the second
+the coordinate along the symmetry axis. Line electrodes become
+cylinders, cones or annular plates, sheet charges become cylindrical or
+annular sheets, and \texttt{AddCharge} deposits a ring of total charge
+\(q\) [elementary charges]. The axis \(r = 0\) requires no boundary
+condition. The orientation of the symmetry axis can be chosen with the
+second argument (\texttt{'x'}, \texttt{'y'} or \texttt{'z'}); by
+default it points along the global \(z\)-axis, so that the solver can
+be combined with other components sharing that convention. A typical
+application is adding a space-charge correction to an analytic
+drift-tube field: describe the tube with \texttt{ComponentAnalyticField}
+(wire along \(z\)), the space charge in an axisymmetric
+\texttt{ComponentPoisson2d} with \emph{grounded} boundaries (the bias
+lives in the analytic part), and register both components with the same
+\texttt{Sensor}, which superposes the fields.
+
+\subsection{Present limitations}
+
+\begin{itemize}
+  \item The model is linear (fully-depleted approximation); free carriers
+  and their feedback on the potential are not included.
+  \item Polygon edges that are not parallel to the coordinate axes are
+  approximated by a staircase.
+  \item Plain (non-mirror) periodicity is not coupled in the solution of
+  the Poisson equation; use mirror periodicity instead.
+\end{itemize}

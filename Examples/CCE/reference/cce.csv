@@ -1,0 +1,11 @@
+# Charge-collection efficiency of the centre strip, computed by Sentaurus
+# Device for the same configurations as the field maps in this example.
+# CCE is the charge collected within 19 ns divided by the deposited charge
+# (16000 electron/hole pairs); see ../README.md.
+# The transients these values were obtained from are in transient_<map>.csv.
+map,fluence_cm-2,bias_V,cce_tcad
+n2271_des,1e15,-1000,0.871
+n2279_des,4e15,-1000,0.753
+n2287_des,8e15,-1000,0.425
+n2296_des,8e15,-500,0.277
+n2305_des,8e15,-250,0.174

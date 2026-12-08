@@ -1,0 +1,62 @@
+import sys
+
+# The Garfield Python bindings rely on ROOT/PyROOT, which is compiled against
+# one specific Python version. Importing from a different minor version
+# silently corrupts the cppyy reference counting and aborts much later with an
+# opaque message such as
+#   Fatal Python error: none_dealloc: deallocating None
+# Fail early and clearly instead of letting that happen.
+_built_for = (@Python_VERSION_MAJOR@, @Python_VERSION_MINOR@)
+if sys.version_info[:2] != _built_for:
+  raise ImportError(
+      'The Garfield Python interface was built for Python {0}.{1}, but is '
+      'being imported from Python {2}.{3}. Please run with python{0}.{1} '
+      '(the interpreter ROOT was built against); other versions corrupt the '
+      'PyROOT bindings.'.format(_built_for[0], _built_for[1],
+                                sys.version_info[0], sys.version_info[1]))
+
+import ROOT
+import os
+
+path = '@CMAKE_INSTALL_PREFIX@/@CMAKE_INSTALL_LIBDIR@'
+if sys.platform == 'darwin':
+  extension = '.dylib'
+else:
+  extension = '.so'
+
+ROOT.gSystem.Load(path + '/libGarfieldRandom' + extension)
+ROOT.gSystem.Load(path + '/libHeed' + extension)
+ROOT.gSystem.Load(path + '/libMagboltz' + extension)
+ROOT.gSystem.Load(path + '/libDegrade' + extension)
+# libGarfield depends on libneBEM (@rpath/libneBEM), so neBEM must be loaded
+# first: otherwise dlopen'ing libGarfield fails to resolve the dependency,
+# since the interpreter process provides no run path for @rpath.
+ROOT.gSystem.Load(path + '/libneBEM' + extension)
+ROOT.gSystem.Load(path + '/libGarfield' + extension)
+
+
+# Make the classes of the Garfield namespace available as attributes of this
+# module, so that user code can say
+#   from Garfield import MediumMagboltz, Sensor
+#   gas = MediumMagboltz('ar', 80., 'co2', 20.)
+# instead of spelling out ROOT.Garfield.MediumMagboltz every time. Lookups are
+# forwarded lazily (PEP 562), so there is no list of names to keep in step with
+# the library.
+def __getattr__(name):
+  # Dunder lookups (__path__, __all__, ...) are made by the import machinery
+  # itself; forwarding them to the namespace is pointless and, for __path__,
+  # would make this module look like a package.
+  if name.startswith('__') and name.endswith('__'):
+    raise AttributeError(name)
+  try:
+    return getattr(ROOT.Garfield, name)
+  except AttributeError:
+    raise AttributeError(
+        "module 'Garfield' has no attribute '{0}' (not found in the Garfield "
+        "namespace)".format(name)) from None
+
+
+def __dir__():
+  # Tab completion in the interpreter, and dir(Garfield), list the classes and
+  # functions of the namespace next to the contents of this module.
+  return sorted(set(globals()) | set(dir(ROOT.Garfield)))

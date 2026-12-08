@@ -1,0 +1,78 @@
+! Specify output folder and location.
+Header
+    Mesh DB "." "counter_cylinder"
+End
+
+! Details of the calculation and output files.
+Simulation
+    Coordinate System = Axi Symmetric
+    Simulation Type = Steady State
+    Steady State Max Iterations = 1
+    Output File = "counter_cylinder.result"
+    Post File = "counter_cylinder.vtu"
+End
+
+! Define constants.
+Constants
+    Permittivity Of Vacuum = 8.8542e-12
+End
+
+! Specify equation and material for the gas filling.
+Body 1
+    Equation = 1
+    Material = 1
+End 
+
+! Define the gas material.
+Material 1
+    Relative Permittivity = 1
+End
+
+! Anode
+Boundary Condition 1
+    Target Boundaries(1) = 100
+    Potential = 3000
+End
+
+! Cathode
+Boundary Condition 2
+    Target Boundaries(1) = 101
+    Potential = 0
+End
+
+! Details of the calculation procedure: all that must
+! be calculated is the potential.
+Equation 1
+    Active Solvers(1) = 1
+    Calculate Electric Energy = True
+End
+
+Solver 1
+    Equation = Stat Elec Solver
+    Variable = Potential
+    Variable DOFs = 1
+    Procedure = "StatElecSolve" "StatElecSolver"
+    Calculate Electric Field = True
+    Calculate Electric Flux = False
+    Linear System Solver = Iterative
+    Linear System Iterative Method = BiCGStab
+    Linear System Max Iterations = 1000
+    Linear System Abort Not Converged = True
+    Linear System Convergence Tolerance = 1.0e-10
+    Linear System Preconditioning = ILU1
+    Steady State Convergence Tolerance = 5.0e-7
+End
+
+! This outputs VTK formatted files (.vtu) for ParaView
+Solver 2
+    Equation = InternalVtuOutputSolver
+    Save Geometry IDs = True
+    Output File Name = counter_cylinder.vtu
+    Ascii Output = True
+    Binary Output = False
+    No Matrix = True
+    Variable = -global vtu_internal_dummy
+    Procedure = "ResultOutputSolve" "ResultOutputSolver"
+    Exec Solver = after saving
+    Output Format = vtu
+End

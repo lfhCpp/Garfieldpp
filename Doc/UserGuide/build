@@ -1,0 +1,35 @@
+#!/bin/sh
+# Standalone build of the Garfield++ User Guide.
+#
+# The document uses fontspec/unicode-math and biblatex, so it must be
+# compiled with LuaLaTeX (not pdflatex) and biber (not bibtex). This mirrors
+# the CMake 'doc-user-guide' target (see Doc/CMakeLists.txt), which is the
+# canonical way to build the documentation (cmake -D GARFIELD_WITH_DOC=ON).
+#
+# The compiler binaries can be overridden via the LUALATEX / BIBER
+# environment variables.
+set -e
+
+LUALATEX="${LUALATEX:-lualatex}"
+BIBER="${BIBER:-biber}"
+JOB=UserGuide
+LATEXOPTS="-shell-escape -interaction=nonstopmode -halt-on-error"
+
+# Intermediate files to remove (the final UserGuide.pdf is kept).
+AUXFILES="$JOB.aux $JOB.bbl $JOB.bcf $JOB.blg $JOB.log $JOB.out \
+          $JOB.run.xml $JOB.toc texput.log"
+
+# Start from a clean slate: a stale/incompatible .bbl or .aux from an earlier
+# (e.g. pdflatex+bibtex) build would otherwise make biblatex abort.
+rm -f $AUXFILES
+
+# First (draft) pass generates the .aux/.bcf; biber resolves the
+# bibliography; the two further passes settle citations, cross-references
+# and the table of contents.
+"$LUALATEX" $LATEXOPTS -draftmode "$JOB".tex
+"$BIBER" "$JOB"
+"$LUALATEX" $LATEXOPTS "$JOB".tex
+"$LUALATEX" $LATEXOPTS "$JOB".tex
+
+# Remove the intermediate files, keeping only UserGuide.pdf.
+rm -f $AUXFILES

@@ -1,0 +1,594 @@
+#include "Garfield/ComponentTcad3d.hh"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace Garfield {
+
+ComponentTcad3d::ComponentTcad3d() : ComponentTcadBase("Tcad3d") {}
+
+void ComponentTcad3d::ElectricField(const double xin, const double yin,
+                                    const double zin, double& ex, double& ey,
+                                    double& ez, double& p, Medium*& m,
+                                    int& status) {
+  // Assume this will work.
+  status = 0;
+  ex = ey = ez = p = 0.;
+  m = nullptr;
+  // Make sure the field map has been loaded.
+  if (!m_ready) {
+    std::cerr << m_className << "::ElectricField:\n"
+              << "    Field map is not available for interpolation.\n";
+    status = -10;
+    return;
+  }
+  std::array<double, 3> x = {xin, yin, zin};
+  std::array<bool, 3> mirr = {false, false, false};
+  // In case of periodicity, reduce to the cell volume.
+  MapCoordinates(x, mirr);
+  // Check if the point is inside the bounding box.
+  if (!InBoundingBox(x)) {
+    status = -6;
+    return;
+  }
+
+  std::array<double, nMaxVertices> w;
+  const size_t i = FindElement(x[0], x[1], x[2], w);
+  if (i >= m_elements.size()) {
+    // Point is outside the mesh.
+    status = -6;
+    return;
+  }
+  const Element& element = m_elements[i];
+  const std::size_t nVertices = ElementVertices(element);
+  for (std::size_t j = 0; j < nVertices; ++j) {
+    const auto index = element.vertex[j];
+    ex += w[j] * m_efield[index][0];
+    ey += w[j] * m_efield[index][1];
+    ez += w[j] * m_efield[index][2];
+    p += w[j] * m_epot[index];
+  }
+  if (mirr[0]) ex = -ex;
+  if (mirr[1]) ey = -ey;
+  if (mirr[2]) ez = -ez;
+
+  if (m_symmetries.Has(Symmetry::Type::Triangle)) {
+    size_t a = 0, b = 1;
+    if (m_symmetries.Has(Symmetry::Type::TriangleXY)) {
+      a = 0;
+      b = 1;
+    } else if (m_symmetries.Has(Symmetry::Type::TriangleXZ)) {
+      a = 0;
+      b = 2;
+    } else {
+      a = 1;
+      b = 2;
+    }
+
+    // Use original coordinates, not mapped ones
+    double xinArr[3] = {xin, yin, zin};
+
+    const double aa = std::abs(xinArr[a]);
+    const double bb = std::abs(xinArr[b]);
+
+    const bool triSwap = m_outsideCone ? (aa <= bb) : (aa >= bb);
+
+    const double signOrigA = (xinArr[a] >= 0.) ? 1. : -1.;
+    const double signOrigB = (xinArr[b] >= 0.) ? 1. : -1.;
+
+    const int oct = m_triangleSymmetricOct;
+
+    const double signOctA = (oct >= 3 && oct <= 5) ? -1. : +1.;
+    const double signOctB = (oct >= 4 && oct <= 7) ? -1. : +1.;
+
+    // Total sign = octant sign × original coordinate sign
+    const double sa = signOrigA * signOctA;
+    const double sb = signOrigB * signOctB;
+    double e[3] = {ex, ey, ez};
+
+    if (triSwap) std::swap(e[a], e[b]);
+
+    e[a] *= sa;
+    e[b] *= sb;
+
+    ex = e[0];
+    ey = e[1];
+    ez = e[2];
+  }
+
+  m = m_regions[element.region].medium;
+  if (!m_regions[element.region].drift || !m) status = -5;
+}
+
+bool ComponentTcad3d::InElement(const double x, const double y, const double z,
+                                const Element& element,
+                                std::array<double, nMaxVertices>& w) const {
+  if (x < element.bbMin[0] || x > element.bbMax[0] || y < element.bbMin[1] ||
+      y > element.bbMax[1] || z < element.bbMin[2] || z > element.bbMax[2]) {
+    return false;
+  }
+  bool inside = false;
+  switch (element.type) {
+    case 2:
+      if (InTriangle(x, y, z, element, w)) inside = true;
+      break;
+    case 5:
+      if (InTetrahedron(x, y, z, element, w)) inside = true;
+      break;
+    default:
+      std::cerr << m_className << "::InElement:\n"
+                << "    Invalid element type (" << element.type << ").\n";
+      break;
+  }
+  return inside;
+}
+
+void ComponentTcad3d::ElectricField(const double x, const double y,
+                                    const double z, double& ex, double& ey,
+                                    double& ez, Medium*& m, int& status) {
+  double v = 0.;
+  ElectricField(x, y, z, ex, ey, ez, v, m, status);
+}
+
+void ComponentTcad3d::DelayedWeightingPotentials(const double xin,
+                                                 const double yin,
+                                                 const double zin,
+                                                 const std::string& label,
+                                                 std::vector<double>& dwp) {
+  if (m_dwtp[label].empty() || m_dwp[label].empty()) {
+    dwp.clear();
+    return;
+  }
+
+  const size_t nt = m_dwtp[label].size();
+  dwp.assign(nt, 0.);
+
+  std::array<double, 3> x = {xin, yin, zin};
+  std::array<bool, 3> mirr = {false, false, false};
+  // In case of periodicity, reduce to the cell volume.
+  MapCoordinates(x, mirr);
+  // Make sure the point is inside the bounding box.
+  if (!InBoundingBox(x)) return;
+
+  // Get the element index and the shape functions.
+  std::array<double, nMaxVertices> w;
+  const size_t i = FindElement(x[0], x[1], x[2], w);
+  // Stop if the point is outside the mesh.
+  if (i >= m_elements.size()) return;
+
+  const Element& element = m_elements[i];
+  const size_t nVertices = ElementVertices(element);
+  for (size_t k = 0; k < nt; ++k) {
+    double v = 0.;
+    for (size_t j = 0; j < nVertices; ++j) {
+      v += w[j] * m_dwp[label][k][element.vertex[j]];
+    }
+    dwp[k] = v;
+  }
+}
+
+bool ComponentTcad3d::Interpolate(
+    const double xin, const double yin, const double zin,
+    const std::vector<std::array<double, 3> >& field, double& fx, double& fy,
+    double& fz) {
+  if (field.empty()) return false;
+  std::array<double, 3> x = {xin, yin, zin};
+  std::array<bool, 3> mirr = {false, false, false};
+  // In case of periodicity, reduce to the cell volume.
+  MapCoordinates(x, mirr);
+  // Make sure the point is inside the bounding box.
+  if (!InBoundingBox(x)) return false;
+
+  std::array<double, nMaxVertices> w;
+  const size_t i = FindElement(x[0], x[1], x[2], w);
+  // Stop if the point is outside the mesh.
+  if (i >= m_elements.size()) return false;
+
+  const Element& element = m_elements[i];
+  const size_t nVertices = ElementVertices(element);
+  for (size_t j = 0; j < nVertices; ++j) {
+    const auto index = element.vertex[j];
+    fx += w[j] * field[index][0];
+    fy += w[j] * field[index][1];
+    fz += w[j] * field[index][2];
+  }
+  if (mirr[0]) fx = -fx;
+  if (mirr[1]) fy = -fy;
+  if (mirr[2]) fz = -fz;
+  return true;
+}
+
+bool ComponentTcad3d::Interpolate(const double xin, const double yin,
+                                  const double zin,
+                                  const std::vector<double>& field, double& f) {
+  f = 0.;
+  if (field.empty()) return false;
+  std::array<double, 3> x = {xin, yin, zin};
+  std::array<bool, 3> mirr = {false, false, false};
+  // In case of periodicity, reduce to the cell volume.
+  MapCoordinates(x, mirr);
+  // Make sure the point is inside the bounding box.
+  if (!InBoundingBox(x)) return false;
+
+  std::array<double, nMaxVertices> w;
+  const auto i = FindElement(x[0], x[1], x[2], w);
+  // Stop if the point is outside the mesh.
+  if (i >= m_elements.size()) return false;
+
+  const Element& element = m_elements[i];
+  const size_t nVertices = ElementVertices(element);
+  for (size_t j = 0; j < nVertices; ++j) {
+    f += w[j] * field[element.vertex[j]];
+  }
+  return true;
+}
+
+double ComponentTcad3d::StepSizeHint(const double x, const double y,
+                                     const double z) {
+  std::array<double, 3> xmirr = {x, y, z};
+  std::array<bool, 3> mirr = {false, false, false};
+  MapCoordinates(xmirr, mirr);
+  if (!InBoundingBox(xmirr)) return 0;
+
+  std::array<double, nMaxVertices> w;
+  const auto i = FindElement(xmirr[0], xmirr[1], xmirr[2], w);
+  if (i >= m_elements.size()) return 0;
+
+  return m_elements[i].length;
+}
+
+Medium* ComponentTcad3d::GetMedium(const double xin, const double yin,
+                                   const double zin) {
+  // Make sure the field map has been loaded.
+  if (!m_ready) throw Exception("Field map not available for interpolation");
+
+  std::array<double, 3> x = {xin, yin, zin};
+  std::array<bool, 3> mirr = {false, false, false};
+  MapCoordinates(x, mirr);
+  // Check if the point is inside the bounding box.
+  if (!InBoundingBox(x)) return nullptr;
+
+  // Determine the shape functions.
+  std::array<double, nMaxVertices> w;
+  const size_t i = FindElement(x[0], x[1], x[2], w);
+  if (i >= m_elements.size()) {
+    // Point is outside the mesh.
+    return nullptr;
+  }
+  return m_regions[m_elements[i].region].medium;
+}
+
+void ComponentTcad3d::FillTree() {
+  // Set up the octree.
+  const float hx = 0.5 * (m_bbMax[0] - m_bbMin[0]);
+  const float hy = 0.5 * (m_bbMax[1] - m_bbMin[1]);
+  const float hz = 0.5 * (m_bbMax[2] - m_bbMin[2]);
+  m_tree.reset(new TetrahedralTree(
+      Vec3(m_bbMin[0] + hx, m_bbMin[1] + hy, m_bbMin[2] + hz),
+      Vec3(hx, hy, hz)));
+
+  // Insert the mesh nodes in the tree.
+  const size_t nVertices = m_vertices.size();
+  for (size_t i = 0; i < nVertices; ++i) {
+    const auto& vtx = m_vertices[i];
+    m_tree->InsertMeshNode(Vec3(vtx[0], vtx[1], vtx[2]), i);
+  }
+
+  // Insert the mesh elements in the tree.
+  const size_t nElements = m_elements.size();
+  for (size_t i = 0; i < nElements; ++i) {
+    const Element& element = m_elements[i];
+    // Skip points and line segments.
+    if (element.type == 0 || element.type == 1) continue;
+    const double bb[6] = {element.bbMin[0], element.bbMin[1], element.bbMin[2],
+                          element.bbMax[0], element.bbMax[1], element.bbMax[2]};
+    m_tree->InsertMeshElement(bb, i);
+  }
+}
+
+bool ComponentTcad3d::GetBoundingBox(double& xmin, double& ymin, double& zmin,
+                                     double& xmax, double& ymax, double& zmax) {
+  if (!m_ready) return false;
+
+  xmin = m_bbMin[0];
+  ymin = m_bbMin[1];
+  zmin = m_bbMin[2];
+  xmax = m_bbMax[0];
+  ymax = m_bbMax[1];
+  zmax = m_bbMax[2];
+
+  if (m_symmetries.Has(Symmetry::Type::PeriodicX) ||
+      m_symmetries.Has(Symmetry::Type::MirrorX)) {
+    xmin = -std::numeric_limits<double>::infinity();
+    xmax = +std::numeric_limits<double>::infinity();
+  } else if (m_symmetries.Has(Symmetry::Type::MirrorFiniteX)) {
+    const int nOps = std::max(0, m_symmetries.GetNOps(0));
+    const double L = m_bbMax[0] - m_bbMin[0];
+    xmin = m_bbMin[0] - nOps * L;
+    xmax = m_bbMax[0] + nOps * L;
+  }
+
+  if (m_symmetries.Has(Symmetry::Type::PeriodicY) ||
+      m_symmetries.Has(Symmetry::Type::MirrorY)) {
+    ymin = -std::numeric_limits<double>::infinity();
+    ymax = +std::numeric_limits<double>::infinity();
+  } else if (m_symmetries.Has(Symmetry::Type::MirrorFiniteY)) {
+    const int nOps = std::max(0, m_symmetries.GetNOps(1));
+    const double L = m_bbMax[1] - m_bbMin[1];
+    ymin = m_bbMin[1] - nOps * L;
+    ymax = m_bbMax[1] + nOps * L;
+  }
+
+  if (m_symmetries.Has(Symmetry::Type::PeriodicZ) ||
+      m_symmetries.Has(Symmetry::Type::MirrorZ)) {
+    zmin = -std::numeric_limits<double>::infinity();
+    zmax = +std::numeric_limits<double>::infinity();
+  } else if (m_symmetries.Has(Symmetry::Type::MirrorFiniteZ)) {
+    const int nOps = std::max(0, m_symmetries.GetNOps(2));
+    const double L = m_bbMax[2] - m_bbMin[2];
+    zmin = m_bbMin[2] - nOps * L;
+    zmax = m_bbMax[2] + nOps * L;
+  }
+
+  return true;
+}
+
+bool ComponentTcad3d::GetElementaryCell(double& xmin, double& ymin,
+                                        double& zmin, double& xmax,
+                                        double& ymax, double& zmax) {
+  if (!m_ready) return false;
+  xmin = m_bbMin[0];
+  ymin = m_bbMin[1];
+  zmin = m_bbMin[2];
+  xmax = m_bbMax[0];
+  ymax = m_bbMax[1];
+  zmax = m_bbMax[2];
+  return true;
+}
+
+size_t ComponentTcad3d::FindElement(const double x, const double y,
+                                    const double z,
+                                    std::array<double, nMaxVertices>& w) const {
+  w.fill(0.);
+  const size_t nElements = m_elements.size();
+
+  // Warm start: try the element found by the previous query on this thread,
+  // then its face-neighbours, before the full tree search. The hint is always
+  // re-validated by InElement, so the result is unchanged.
+  size_t& last = LastElement();
+  const bool useCache = m_useElementSearchCache && last < nElements;
+  if (useCache && InElement(x, y, z, m_elements[last], w)) return last;
+  if (useCache && m_useNeighbourSearch && last < m_neighbours.size()) {
+    for (const int nb : m_neighbours[last]) {
+      if (nb < 0) continue;
+      if (InElement(x, y, z, m_elements[nb], w)) {
+        last = nb;
+        return nb;
+      }
+    }
+  }
+
+  if (m_tree) {
+    const auto& elements = m_tree->GetElementsInBlock(Vec3(x, y, z));
+    for (const auto i : elements) {
+      if (InElement(x, y, z, m_elements[i], w)) {
+        last = i;
+        return i;
+      }
+    }
+  } else {
+    for (size_t i = 0; i < nElements; ++i) {
+      if (InElement(x, y, z, m_elements[i], w)) {
+        last = i;
+        return i;
+      }
+    }
+  }
+  if (m_debug) {
+    std::cerr << m_className << "::FindElement:\n"
+              << "    Point (" << x << ", " << y << ", " << z
+              << ") is outside the mesh.\n";
+  }
+  return m_elements.size();
+}
+
+bool ComponentTcad3d::GetElement(const size_t i, double& vol, double& dmin,
+                                 double& dmax, int& type) const {
+  if (i >= m_elements.size()) throw Exception("Index out of range");
+
+  const Element& element = m_elements[i];
+  type = element.type;
+  if (element.type == 2) {
+    // Triangle
+    const auto& v0 = m_vertices[element.vertex[0]];
+    const auto& v1 = m_vertices[element.vertex[1]];
+    const auto& v2 = m_vertices[element.vertex[2]];
+    const double vx =
+        (v1[1] - v0[1]) * (v2[2] - v0[2]) - (v1[2] - v0[2]) * (v2[1] - v0[1]);
+    const double vy =
+        (v1[2] - v0[2]) * (v2[0] - v0[0]) - (v1[0] - v0[0]) * (v2[2] - v0[2]);
+    const double vz =
+        (v1[0] - v0[0]) * (v2[1] - v0[1]) - (v1[1] - v0[1]) * (v2[0] - v0[0]);
+    vol = sqrt(vx * vx + vy * vy + vz * vz);
+    const double a = sqrt(pow(v1[0] - v0[0], 2) + pow(v1[1] - v0[1], 2) +
+                          pow(v1[2] - v0[2], 2));
+    const double b = sqrt(pow(v2[0] - v0[0], 2) + pow(v2[1] - v0[1], 2) +
+                          pow(v2[2] - v0[2], 2));
+    const double c = sqrt(pow(v1[0] - v2[0], 2) + pow(v1[1] - v2[1], 2) +
+                          pow(v1[2] - v2[2], 2));
+    dmin = std::min({a, b, c});
+    dmax = std::max({a, b, c});
+  } else if (element.type == 5) {
+    // Tetrahedron
+    const auto& v0 = m_vertices[element.vertex[0]];
+    const auto& v1 = m_vertices[element.vertex[1]];
+    const auto& v2 = m_vertices[element.vertex[2]];
+    const auto& v3 = m_vertices[element.vertex[3]];
+    vol = fabs((v3[0] - v0[0]) * ((v1[1] - v0[1]) * (v2[2] - v0[2]) -
+                                  (v2[1] - v0[1]) * (v1[2] - v0[2])) +
+               (v3[1] - v0[1]) * ((v1[2] - v0[2]) * (v2[0] - v0[0]) -
+                                  (v2[2] - v0[2]) * (v1[0] - v0[0])) +
+               (v3[2] - v0[2]) * ((v1[0] - v0[0]) * (v2[1] - v0[1]) -
+                                  (v3[0] - v0[0]) * (v1[1] - v0[1]))) /
+          6.;
+    // Loop over all pairs of m_vertices.
+    for (size_t j = 0; j < nMaxVertices - 1; ++j) {
+      const auto& vj = m_vertices[element.vertex[j]];
+      for (size_t k = j + 1; k < nMaxVertices; ++k) {
+        const auto& vk = m_vertices[element.vertex[k]];
+        // Compute distance.
+        const double dist = sqrt(pow(vj[0] - vk[0], 2) + pow(vj[1] - vk[1], 2) +
+                                 pow(vj[2] - vk[2], 2));
+        if (k == 1) {
+          dmin = dmax = dist;
+        } else {
+          if (dist < dmin) dmin = dist;
+          if (dist > dmax) dmax = dist;
+        }
+      }
+    }
+  } else {
+    std::cerr << m_className << "::GetElement:\n"
+              << "    Unexpected element type (" << element.type << ").\n";
+    return false;
+  }
+  return true;
+}
+
+bool ComponentTcad3d::GetNode(const size_t i, double& x, double& y,
+                              double& z) const {
+  if (i >= m_vertices.size()) {
+    std::cerr << m_className << "::GetNode: Index out of range.\n";
+    return false;
+  }
+
+  x = m_vertices[i][0];
+  y = m_vertices[i][1];
+  z = m_vertices[i][2];
+  return true;
+}
+
+bool ComponentTcad3d::InTetrahedron(const double x, const double y,
+                                    const double z, const Element& element,
+                                    std::array<double, nMaxVertices>& w) const {
+  const auto& v0 = m_vertices[element.vertex[0]];
+  const auto& v1 = m_vertices[element.vertex[1]];
+  const auto& v2 = m_vertices[element.vertex[2]];
+  const auto& v3 = m_vertices[element.vertex[3]];
+  const double x10 = v1[0] - v0[0];
+  const double y10 = v1[1] - v0[1];
+  const double z10 = v1[2] - v0[2];
+
+  const double x20 = v2[0] - v0[0];
+  const double y20 = v2[1] - v0[1];
+  const double z20 = v2[2] - v0[2];
+
+  const double x30 = v3[0] - v0[0];
+  const double y30 = v3[1] - v0[1];
+  const double z30 = v3[2] - v0[2];
+
+  const double x21 = v2[0] - v1[0];
+  const double y21 = v2[1] - v1[1];
+  const double z21 = v2[2] - v1[2];
+
+  const double x31 = v3[0] - v1[0];
+  const double y31 = v3[1] - v1[1];
+  const double z31 = v3[2] - v1[2];
+
+  const double x32 = v3[0] - v2[0];
+  const double y32 = v3[1] - v2[1];
+  const double z32 = v3[2] - v2[2];
+
+  w[0] = (x - v1[0]) * (y21 * z31 - y31 * z21) +
+         (y - v1[1]) * (z21 * x31 - z31 * x21) +
+         (z - v1[2]) * (x21 * y31 - x31 * y21);
+
+  w[0] /= x10 * (y31 * z21 - y21 * z31) + y10 * (z31 * x21 - z21 * x31) +
+          z10 * (x31 * y21 - x21 * y31);
+  if (w[0] < 0.) return false;
+
+  w[1] = (x - v2[0]) * (-y20 * z32 + y32 * z20) +
+         (y - v2[1]) * (-z20 * x32 + z32 * x20) +
+         (z - v2[2]) * (-x20 * y32 + x32 * y20);
+
+  w[1] /= x21 * (y20 * z32 - y32 * z20) + y21 * (z20 * x32 - z32 * x20) +
+          z21 * (x20 * y32 - x32 * y20);
+  if (w[1] < 0.) return false;
+
+  w[2] = (x - v3[0]) * (y30 * z31 - y31 * z30) +
+         (y - v3[1]) * (z30 * x31 - z31 * x30) +
+         (z - v3[2]) * (x30 * y31 - x31 * y30);
+
+  w[2] /= x32 * (y31 * z30 - y30 * z31) + y32 * (z31 * x30 - z30 * x31) +
+          z32 * (x31 * y30 - x30 * y31);
+  if (w[2] < 0.) return false;
+
+  w[3] = (x - v0[0]) * (y20 * z10 - y10 * z20) +
+         (y - v0[1]) * (z20 * x10 - z10 * x20) +
+         (z - v0[2]) * (x20 * y10 - x10 * y20);
+
+  w[3] /= x30 * (y20 * z10 - y10 * z20) + y30 * (z20 * x10 - z10 * x20) +
+          z30 * (x20 * y10 - x10 * y20);
+  if (w[3] < 0.) return false;
+
+  if (m_debug) {
+    // Reconstruct the point from the local coordinates.
+    const double xr = w[0] * v0[0] + w[1] * v1[0] + w[2] * v2[0] + w[3] * v3[0];
+    const double yr = w[0] * v0[1] + w[1] * v1[1] + w[2] * v2[1] + w[3] * v3[1];
+    const double zr = w[0] * v0[2] + w[1] * v1[2] + w[2] * v2[2] + w[3] * v3[2];
+    std::cout << m_className << "::InTetrahedron:\n"
+              << "    Original coordinates:      (" << x << ", " << y << ", "
+              << z << ")\n"
+              << "    Local coordinates:         (" << w[0] << ", " << w[1]
+              << ", " << w[2] << ", " << w[3] << ")\n"
+              << "    Reconstructed coordinates: (" << xr << ", " << yr << ", "
+              << zr << ")\n"
+              << "    Checksum: " << w[0] + w[1] + w[2] + w[3] - 1. << "\n";
+  }
+
+  return true;
+}
+
+bool ComponentTcad3d::InTriangle(const double x, const double y, const double z,
+                                 const Element& element,
+                                 std::array<double, nMaxVertices>& w) const {
+  const auto& v0 = m_vertices[element.vertex[0]];
+  const auto& v1 = m_vertices[element.vertex[1]];
+  const auto& v2 = m_vertices[element.vertex[2]];
+
+  const double v1x = v1[0] - v0[0];
+  const double v2x = v2[0] - v0[0];
+  const double v1y = v1[1] - v0[1];
+  const double v2y = v2[1] - v0[1];
+  const double v1z = v1[2] - v0[2];
+  const double v2z = v2[2] - v0[2];
+
+  // Check whether the point lies in the plane of the triangle.
+  // Compute the coefficients of the plane equation.
+  const double a = v1y * v2z - v2y * v1z;
+  const double b = v1z * v2x - v2z * v1x;
+  const double c = v1x * v2y - v2x * v1y;
+  const double d = a * v0[0] + b * v0[1] + c * v0[2];
+  // Check if the point satisfies the plane equation.
+  if (a * x + b * y + c * z != d) return false;
+
+  // Map (x, y) onto local variables (b, c) such that
+  // P = A + b * (B - A) + c * (C - A)
+  // A point P is inside the triangle ABC if b, c > 0 and b + c < 1;
+  // b, c are also weighting factors for points B, C
+  w[1] = ((x - v0[0]) * v2y - (y - v0[1]) * v2x) / (v1x * v2y - v1y * v2x);
+  if (w[1] < 0. || w[1] > 1.) return false;
+  w[2] = ((v0[0] - x) * v1y - (v0[1] - y) * v1x) / (v1x * v2y - v1y * v2x);
+  if (w[2] < 0. || w[1] + w[2] > 1.) return false;
+
+  // Weighting factor for point A
+  w[0] = 1. - w[1] - w[2];
+
+  return true;
+}
+}  // namespace Garfield

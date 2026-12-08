@@ -1,0 +1,112 @@
+\chapter{Random numbers}
+\label{App:Random}
+
+All random numbers used in the simulation come from the static class
+\texttt{Random}, through the functions declared in \texttt{Random.hh}
+(\texttt{RndmUniform}, \texttt{RndmGaussian}, \texttt{RndmPolya}, \ldots).
+
+\section{Choosing the generator}
+
+By default, the generator is ROOT's \texttt{TRandom3}, wrapped in the class
+\texttt{RandomEngineRoot}. An alternative wrapper,
+\texttt{RandomEngineSTL}, uses \texttt{std::mt19937} from the standard
+library. Passing an engine to \texttt{SetEngine} makes it the one the
+calling thread draws from,
+\begin{lstlisting}
+Garfield::RandomEngineSTL engine(4711);
+Garfield::Random::SetEngine(engine);
+\end{lstlisting}
+Your own generator can be used in the same way. It only has to provide the
+three functions the wrappers above provide, that is
+\begin{lstlisting}
+double Draw();                 // a random number in [0, 1)
+void SetSeed(const seed_t& s); // seed the generator
+seed_t GetSeed();              // the seed that was set
+\end{lstlisting}
+deriving from \texttt{RandomEngine} is not required.
+
+\texttt{SetEngine} takes a \emph{copy} of the object it is given. Seeding the
+original afterwards therefore has no effect; the seed has to be set before
+handing the engine over, as in the example above.
+
+\section{Seeding}
+
+Unless a seed is set, the generator takes one from the operating system and
+every run is different. Setting a seed makes a run reproducible,
+\begin{lstlisting}
+Garfield::Random::SetSeed(123456);
+\end{lstlisting}
+which is equivalent to constructing an engine of the default type with that
+seed and passing it to \texttt{SetEngine}. A seed of zero means ``take one
+from the operating system''.
+
+\texttt{GetSeed} returns the seed in use. If none was set, one is drawn at
+that point and kept, so
+\begin{lstlisting}
+std::cout << "seed: " << Garfield::Random::GetSeed() << "\n";
+\end{lstlisting}
+is enough to be able to repeat a run that was not seeded deliberately.
+
+\section{Several threads}
+
+Each thread draws from a generator of its own, and a thread that has not been
+given one seeds it from the operating system. \texttt{SetEngine} and
+\texttt{SetSeed} act on the calling thread. Besides that, they record a
+\emph{master seed}: the seed passed to \texttt{SetSeed}, or the one carried by
+the engine passed to \texttt{SetEngine}.
+
+The master seed is what the worker threads are seeded from. A thread asks for
+a \emph{stream} and is seeded with a value derived from the master seed and
+the stream number,
+\begin{lstlisting}
+const auto stream = Garfield::Random::NewStream(); // hands out stream numbers
+Garfield::Random::UseStream(stream);               // in the worker thread
+\end{lstlisting}
+\texttt{NewStream} is meant to be called by the thread that hands out the
+work, so that the numbering does not depend on the order in which the threads
+happen to start; \texttt{UseStream} is called by the thread doing the work.
+Different streams do not overlap and do not repeat the sequence of the main
+thread.
+
+The transport classes do this for you: \texttt{AvalancheMicroscopic} and
+\texttt{AvalancheMC} reserve a stream for each of their workers, so a
+multithreaded avalanche (\texttt{EnableMultithreading}) started from a given
+seed gives the same drift lines every time.
+
+If you parallelise your own loop, the two functions above are what you need.
+Reserving one stream per \emph{item of work} rather than per thread is worth
+the trouble: the stream then belongs to the electron (or the event) and not
+to whichever thread happens to pick it up, so the result no longer depends on
+the number of threads or on how the loop is scheduled.
+\begin{lstlisting}
+std::vector<std::uint64_t> streams(n, 0);
+for (auto& stream : streams) stream = Garfield::Random::NewStream();
+#pragma omp parallel for
+for (std::size_t k = 0; k < n; ++k) {
+  Garfield::Random::UseStream(streams[k]);
+  // ... transport item k ...
+}
+\end{lstlisting}
+
+Note that a transport class does not share its own work out over threads when
+it is called from inside an OpenMP parallel region: the two levels of
+parallelism would otherwise multiply. Switching \texttt{EnableMultithreading}
+on in a loop that is already parallel therefore has no effect (a message says
+so once).
+
+\section{What reproducibility does and does not cover}
+
+With a seed set, and for the same number of threads, the trajectories of a
+multithreaded run repeat exactly. Three things are outside that guarantee.
+\begin{itemize}
+  \item
+  The number of threads is part of the input: the work is shared out
+  differently, so a run with two threads does not reproduce a run with four.
+  \item
+  With an avalanche size limit (\texttt{EnableAvalancheSizeLimit}), the point
+  at which the workers stop depends on how far each of them has got, which is
+  not reproducible. The limit is respected to within one particle per thread.
+  \item
+  Signals are accumulated by the worker threads in an order that is not fixed,
+  so the sum in a bin can differ in its last digits from one run to the next.
+\end{itemize}

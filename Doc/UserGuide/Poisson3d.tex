@@ -1,0 +1,159 @@
+% Description of ComponentPoisson3d. Kept as a separate file until the
+% class is mature enough for a beta release; to be \input into (or merged
+% with) Components.tex afterwards.
+
+\section{Built-in three-dimensional Poisson solver}
+
+The class \texttt{ComponentPoisson3d} solves the linear Poisson equation
+\[
+  -\nabla\cdot\left(\varepsilon\nabla\phi\right) = \rho
+\]
+on a tetrahedral mesh generated from a graded, axis-aligned grid,
+without requiring an external field solver. It complements the
+two-dimensional solver (\texttt{ComponentPoisson2d}): use the 2D class
+for structures with a translationally invariant cross-section, and the
+3D class for genuinely three-dimensional problems -- pixel sensors, and
+in particular \emph{space-charge distortions in gas-based detectors},
+for which a dynamic charge-deposition interface is provided (see below).
+
+\texttt{ComponentPoisson3d} derives from \texttt{ComponentFieldMap};
+field evaluation, weighting potentials and mirror periodicities are
+handled by the base class.
+
+\subsection{Describing the structure}
+
+The layout is described by axis-aligned boxes and by electrodes on
+axis-aligned rectangles.
+\begin{lstlisting}
+bool AddRegion(const double x0, const double y0, const double z0,
+               const double x1, const double y1, const double z1,
+               Medium* medium, const std::string& label = "");
+bool AddElectrode(const double x0, const double y0, const double z0,
+                  const double x1, const double y1, const double z1,
+                  const double v, const std::string& label);
+\end{lstlisting}
+Regions added later take precedence in case of overlaps. Electrode
+rectangles must be axis-aligned (the coordinates coinciding along
+exactly one axis); rectangles sharing the same label form a single
+electrode, and the label identifies the weighting potential. Adjacent
+electrodes may not touch (they would share mesh nodes); leave a small
+gap, as in a real pixel matrix. Region boundaries not covered by an
+electrode are homogeneous Neumann boundaries.
+
+Doping (in semiconductor regions), Gaussian implants below a baseline
+rectangle, arbitrary doping profiles, a static space-charge density and
+fixed sheet charges on rectangles are specified as in the 2D class:
+\begin{lstlisting}
+bool SetDoping(const std::string& region, const double nd, const double na);
+void AddImplant(x0, y0, z0, x1, y1, z1, peak, depth, sigma, lateral = 0.8);
+void SetDopingProfile(std::function<double(double, double, double)> f);
+void SetSpaceCharge(std::function<double(double, double, double)> f);
+bool AddInterfaceCharge(x0, y0, z0, x1, y1, z1, q);
+\end{lstlisting}
+Concentrations are in \(\mathrm{cm}^{-3}\), sheet charges in elementary
+charges per \(\mathrm{cm}^{2}\). As in two dimensions, the model is
+linear (fully-depleted approximation): heavily doped contacts should be
+represented as electrodes, not as doping.
+
+\subsection{Initialisation, bias changes and weighting potentials}
+
+\begin{lstlisting}
+bool Initialise();
+bool SetVoltage(const std::string& label, const double v);
+bool Solve();
+\end{lstlisting}
+\texttt{Initialise} generates the mesh, factorises the system and
+computes the space-charge solution. The potential is represented as the
+space-charge solution plus the electrode weighting potentials scaled by
+the bias voltages, so a bias change (\texttt{SetVoltage} followed by
+\texttt{Solve}) requires no new linear solve.
+
+Weighting potentials are computed \emph{lazily}, on the first request
+per electrode -- important for pixel matrices with many pads, where
+only a few weighting potentials are typically needed. Use
+\begin{lstlisting}
+bool RequestWeightingPotential(const std::string& label);
+\end{lstlisting}
+to trigger the computation explicitly, \textit{e.\,g.}~before starting
+multi-threaded transport. Translated copies of a pad's weighting
+potential can be made with \texttt{CopyWeightingPotential} (inherited
+from \texttt{ComponentFieldMap}).
+
+\subsection{Dynamic space charge}
+
+For simulating space-charge effects, charge produced or moved by the
+transport classes can be deposited into the solver:
+\begin{lstlisting}
+bool AddCharge(const double x, const double y, const double z,
+               const double q);
+void ClearCharge();
+double GetTotalDepositedCharge();
+\end{lstlisting}
+where \texttt{q} is in elementary charges (positive for positive
+charge). The charge is assigned to the nodes of the containing mesh
+element with the element shape functions (a consistent finite-element
+load); charge deposited on electrode nodes is considered collected.
+The canonical time-stepped loop is
+\begin{lstlisting}
+cmp.Initialise();
+for (each time step) {
+  // Drift the ions in the present field.
+  // ...
+  cmp.ClearCharge();
+  for (each ion) cmp.AddCharge(x, y, z, q);
+  cmp.Solve();   // one linear solve; the matrix is reused
+}
+\end{lstlisting}
+Only the right-hand side changes when charge moves, so each
+\texttt{Solve} costs a single back-substitution (below the automatic
+direct-solver size limit) or one iterative solve. See
+\texttt{Examples/Poisson3d/ionCloud.C} for a complete program drifting
+an ion cloud with \texttt{AvalancheMC} and updating the field
+self-consistently.
+
+\subsection{Element order, mesh granularity and solver settings}
+
+\begin{lstlisting}
+void SetElementOrder(const unsigned int order);  // 1 or 2 (default)
+void SetMeshGranularity(const double hmin, const double hmax);
+\end{lstlisting}
+Quadratic elements (order 2, default) converge as \(O(h^{2})\) in the
+field and are recommended whenever the local field accuracy matters
+(gain layers, avalanche calculations). Linear elements (order 1) have
+about eight times fewer unknowns on the same mesh and are well suited
+to space-charge and distortion studies; note that the field is then
+piecewise constant, which adaptive drift-line integrators handle less
+efficiently. The mesh is refined towards electrode, implant and
+sheet-charge edges (\texttt{hmin}) and coarsens towards the bulk
+(\texttt{hmax}); defaults are 1/20 of the largest extent and a quarter
+of that near edges. Verify that the results are stable against mesh
+refinement.
+
+The tolerance and iteration limit of the iterative solver can be set
+with \texttt{SetTolerance} and \texttt{SetMaxIterations}. On the Eigen
+backend, systems up to \(3\times10^{4}\) unknowns are by default
+solved with a direct factorisation (exact, fastest per right-hand
+side); larger systems use a preconditioned conjugate-gradient method.
+The strategy can be overridden with \texttt{SetSolverMode}: for
+time-stepped space-charge loops with many field updates on a larger
+mesh, the direct mode amortises its factorisation cost (as a guide,
+at \(8\times10^{4}\) unknowns the factorisation takes a few
+hundred seconds and of order a gigabyte of memory, and pays off after
+a few tens of \texttt{Solve} calls). As a rough orientation for
+mesh-size choices: at \(10^{6}\) unknowns, an iterative solve takes
+several minutes per right-hand side, which in practice limits
+time-stepped loops to meshes of order \(10^{5}\) unknowns.
+
+\subsection{Present limitations}
+
+\begin{itemize}
+  \item The model is linear; free carriers and their feedback on the
+  potential are not included.
+  \item Geometries are built from axis-aligned boxes and rectangles;
+  other shapes are approximated by staircases.
+  \item Plain (non-mirror) periodicity is not coupled in the solution;
+  use mirror periodicity instead.
+  \item Charge deposited via \texttt{AddCharge} is static between
+  solves; removal of drifted-out charge is the caller's responsibility
+  (redeposit the current population each step, as in the example).
+\end{itemize}

@@ -1,0 +1,162 @@
+# Docker images all from:
+# https://github.com/root-project/root-docker
+
+build-gpu-nvidia:
+  stage: build
+  image: archlinux/archlinux:base-devel
+  parallel:
+    matrix:
+    - GPU: ['ON','OFF']
+
+  tags:
+    - k8s-gpu
+  before_script:
+    - pacman-key --init
+    - pacman -Syu --noconfirm
+    - pacman -S --noconfirm --overwrite '*libGLX_indirect.so.0' --assume-installed opencl-nvidia root-cuda cmake cern-vdt unuran openmpi vc gcc-fortran
+    - source /etc/profile
+  script:
+    - nvidia-smi
+    - cmake -E rm -rf ./build
+    - cmake -E make_directory ./build
+    - cmake -S . -B ./build -D CMAKE_INSTALL_PREFIX:PATH=./install -D GARFIELD_WITH_CUDA:BOOL=$GPU
+    - cmake --build ./build --config Debug --parallel 5
+
+
+build-alma9:
+  stage: build
+  image: rootproject/root:6.30.02-alma9
+  before_script:
+    - yum install libXmu-devel motif-devel -y
+  script:
+    - rm -rf build
+    - mkdir build
+    - cd build
+    - cmake3 -DCMAKE_INSTALL_PREFIX=/usr/local -DROOTSYS=/usr/lib ../
+    - make -j4
+    - make install
+  artifacts:
+    paths:
+      # depending on your build setup it's most likely a good idea to cache outputs to reduce the build time
+      # cache:
+      #   paths:
+      #     - "*.o"  
+      
+# Docker image chosen to match build instructions at:
+# https://garfieldpp.web.cern.ch/garfieldpp/getting-started/
+
+build-ubuntu25:
+  stage: build
+  image: rootproject/root:6.36.00-ubuntu25.04
+  script:
+    - rm -rf build
+    - mkdir build
+    - cd build
+    - cmake -DROOTSYS=/usr/lib ../
+    - make -j4
+    - make install
+
+build-ubuntu24:
+  stage: build
+  image: rootproject/root:6.34.00-ubuntu24.10
+  script:
+    - rm -rf build
+    - mkdir build
+    - cd build
+    - cmake -DROOTSYS=/usr/lib ../
+    - make -j4
+    - make install
+
+build-fedora41:
+  stage: build
+  image: fedora:41
+  script:
+    # root-genvector: TGeoBBox.h includes Math/Vector3D.h in recent ROOT.
+    - dnf --nodocs --assumeyes install cmake gcc gcc-fortran 
+    - dnf --nodocs --assumeyes install root root-geom  root-gui root-gdml root-genvector root-graf3d-gl
+    - rm -rf build
+    - mkdir build
+    - cd build
+    - cmake ../
+    - make -j4
+    - make install
+    
+build-fedora-latest:
+  stage: build
+  image: fedora:latest
+  script:
+    - dnf --nodocs --assumeyes install cmake gcc gcc-fortran
+    - dnf --nodocs --assumeyes install root root-geom  root-gui root-gdml root-genvector root-graf3d-gl
+    - test -f /usr/include/root/TGLAnnotation.h
+    - rm -rf build
+    - mkdir build
+    - cd build
+    - cmake ../
+    - make -j4
+    - make install
+
+# Lint the user guide: flag documented C++ signatures whose name no longer
+# exists in the headers (fails the job), or whose argument count is
+# incompatible with any header overload (warning only). See
+# Doc/UserGuide/check_signatures.py.
+check-doc-signatures:
+  stage: build
+  needs: []
+  image: python:3-slim
+  script:
+    - python3 Doc/UserGuide/check_signatures.py -v
+
+# Build the library and run the test suite (see Tests/README.md).
+# The job is run twice, once with and once without Eigen, so that both
+# linear-algebra backends stay covered. GARFIELD_TEST_BACKEND makes
+# LinAlg.test fail if the expected backend was not compiled in (otherwise a
+# build in which Eigen is not found would silently test the fallback).
+.test:
+  stage: test
+  needs: []
+  image: rootproject/root:6.36.00-ubuntu25.04
+  parallel:
+    matrix:
+      - EIGEN: ['ON', 'OFF']
+  before_script:
+    - if [ "$EIGEN" = "ON" ]; then apt-get update -qq && apt-get install -y -qq libeigen3-dev; fi
+  script:
+    - cmake -S . -B build -DROOTSYS=/usr/lib -DGARFIELD_WITH_EIGEN=$EIGEN -DGARFIELD_WITH_EXAMPLES=OFF
+    - cmake --build build --parallel 4
+    - if [ "$EIGEN" = "ON" ]; then export GARFIELD_TEST_BACKEND=Eigen; else export GARFIELD_TEST_BACKEND=built-in; fi
+    - ctest --test-dir build $CTEST_ARGS --output-on-failure --output-junit $CI_PROJECT_DIR/ctest-$EIGEN.xml
+  artifacts:
+    when: always
+    reports:
+      junit: ctest-*.xml
+
+# Per-commit: only the tests labelled "quick".
+test:
+  extends: .test
+  variables:
+    CTEST_ARGS: "-L quick"
+  rules:
+    - if: $CI_PIPELINE_SOURCE != "schedule"
+
+# Scheduled pipeline: the complete suite.
+test-nightly:
+  extends: .test
+  variables:
+    CTEST_ARGS: ""
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+
+docs:
+  stage: build
+  needs: []
+  image: archlinux/archlinux:base-devel
+  before_script:
+    - pacman-key --init
+    - pacman -Syu --noconfirm
+    - pacman -S --noconfirm doxygen texlive-bin texlive-basic texlive-latex texlive-latexextra texlive-luatex texlive-fontsrecommended texlive-fontutils texlive-latexrecommended texlive-bibtexextra texlive-plaingeneric otf-latinmodern-math otf-latin-modern cmake gcc-fortran root cern-vdt biber
+  script:
+    - cmake -E rm -rf ./build
+    - cmake -E make_directory ./build
+    - cmake -S . -B ./build -D CMAKE_INSTALL_PREFIX:PATH=./install -D GARFIELD_WITH_DOC:BOOL=TRUE -D GARFIELD_WITH_EXAMPLES:BOOL=FALSE -D GARFIELD_WITH_TESTS:BOOL=FALSE
+    - cmake --build ./build --config Debug --parallel 5 --target docs
+    - cmake --install ./build --config Debug --parallel 5 --component docs

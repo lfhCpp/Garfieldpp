@@ -1,0 +1,11 @@
+# Allowlist for check_signatures.py.
+#
+# One bare method/constructor name per line. Any documented signature with a
+# name listed here is skipped entirely (both the "not found" ERROR and the
+# arity WARN). Use this only for intentional cases where the guide documents a
+# name that does not correspond one-to-one to a header declaration, e.g. a
+# conceptual/pseudocode signature or a deliberately simplified overload.
+#
+# Lines starting with "#" and blank lines are ignored.
+#
+# (currently empty)

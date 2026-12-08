@@ -1,0 +1,182 @@
+The classes for visualizing fields (\texttt{ViewField}), cell layouts
+(\texttt{ViewCell}), geometries (\texttt{ViewGeometry}), meshes
+(\texttt{ViewFEMesh}), drift lines (\texttt{ViewDrift}), isochrons
+(\texttt{ViewIsochrons}), signals (\texttt{ViewSignal}), and transport
+parameters (\texttt{ViewMedium}) are described in the respective chapters of
+this guide, together with the simulation classes they visualize.
+This chapter describes the features they have in common:
+the coordinate conventions and display units,
+how to combine (superimpose) plots from different viewers on the same canvas,
+the three-dimensional plots and the interactive OpenGL viewer,
+and how to make animations.
+
+\section{Canvases, coordinates, and display units}
+By default, each view creates its own canvas when plotting.
+To draw on an existing canvas (or pad) instead, use
+\begin{lstlisting}
+void SetCanvas(TPad* pad);
+\end{lstlisting}
+which is also the way to superimpose the output of several views
+(Sec.~\ref{Sec:CombiningPlots}).
+
+All coordinates and dimensions passed to a view --
+\textit{e.\,g.} the plot region (\texttt{SetArea}) and the viewing plane
+(\texttt{SetPlane}) -- are in cm, as everywhere else in Garfield++.
+The spatial axes of the plots, however, can be drawn in a more convenient
+length unit,
+\begin{lstlisting}
+void SetLengthUnit(const std::string& unit);
+void EnableAutoLengthUnit(const bool on = true);
+\end{lstlisting}
+where \texttt{unit} can be \texttt{"m"}, \texttt{"cm"} (default),
+\texttt{"mm"}, \texttt{"um"} (or \texttt{"micron"}), or \texttt{"nm"}.
+With \texttt{EnableAutoLengthUnit}, a suitable unit is chosen automatically
+from the extent of each plot
+(\textit{e.\,g.} \(\mu\)m for a silicon sensor or a GEM).
+The display unit affects only the axes (and, for three-dimensional plots,
+the scene coordinates handed to ROOT, see Sec.~\ref{Sec:GLViewer});
+it does not change the meaning of any coordinate passed to the view.
+
+\section{Combining plots}\label{Sec:CombiningPlots}
+Plots from different views can be superimposed by drawing them on the same
+canvas. The recipe is to plot the ``base'' view first,
+and the overlays afterwards:
+\begin{lstlisting}
+TCanvas* canvas = new TCanvas("c", "", 600, 600);
+fieldView.SetCanvas(canvas);
+fieldView.SetArea(-2., -2., 2., 2.);
+fieldView.PlotContour();
+// Overlay the cell layout.
+cellView.SetCanvas(canvas);
+cellView.Plot2d();
+\end{lstlisting}
+The view that establishes the plot (here \texttt{fieldView}) records its
+configuration on the pad, and views drawn on the same pad afterwards adopt it
+automatically: the display unit always, and the viewing plane and plot
+region unless they were set explicitly on the overlaying view.
+Explicit settings on the overlaying view take precedence
+(a warning is printed if its viewing plane differs from the one of the pad).
+In the example above, \texttt{cellView} therefore draws the cell layout in
+the same region as the field plot, without further configuration.
+
+To copy the viewing plane, plot region, and display unit between two views
+explicitly -- for instance to use the same configuration on different
+canvases -- use
+\begin{lstlisting}
+void MatchView(const ViewBase& view);
+\end{lstlisting}
+
+\section{Three-dimensional plots}\label{Sec:Plot3d}
+The viewers of spatial content provide \texttt{Plot2d} and \texttt{Plot3d}
+methods (a generic \texttt{Plot(twod, ...)} is kept for backward
+compatibility where it existed).
+Three-dimensional plots are drawn twice: as a wireframe on the canvas, and --
+unless the \texttt{ogl} flag of the plot method is set to \texttt{false}, or
+the program runs in batch mode -- in an interactive OpenGL viewer
+(Sec.~\ref{Sec:GLViewer}), which opens once the current plotting sequence
+has finished.
+\begin{lstlisting}
+// Geometry (solids).
+void ViewGeometry::Plot3d(const bool ogl = true);
+// Cell layout.
+void ViewCell::Plot3d(const bool ogl = true);
+// Mesh: by default only the boundaries between different materials
+// (outline = true); otherwise all elements are drawn individually.
+bool ViewFEMesh::Plot3d(const bool outline = true, const bool ogl = true);
+// Contour lines of the field/potential, on the current viewing plane.
+void ViewField::Plot3d(const std::string& option = "v", const bool ogl = true);
+// Drift lines, or (with snapshot = true) the electron/ion positions.
+void ViewDrift::Plot3d(const bool axis = true, const bool ogl = true,
+                       const bool snapshot = false);
+\end{lstlisting}
+Three-dimensional plots can be combined on one canvas like two-dimensional
+ones: the first view establishes the scene (box, axes, display unit), and
+subsequent views draw into it.
+For example, plotting the mesh of a GEM followed by the potential contours,
+\begin{lstlisting}
+meshView.SetCanvas(canvas);
+meshView.Plot3d();
+fieldView.SetCanvas(canvas);
+fieldView.SetPlane(0, -1, 0, 0, 0, 0);
+fieldView.SetArea(-0.007, -0.02, 0.007, 0.02);
+fieldView.Plot3d();
+\end{lstlisting}
+shows the contour lines in the \(x\)--\(z\) plane cutting through the
+three-dimensional mesh.
+\texttt{ViewField::Plot3d} takes the same option strings as
+\texttt{PlotContour} (Table~\ref{Tab:ViewFieldOptionStrings});
+contour lines drawn by a previous call on the same pad are replaced.
+
+\section{The OpenGL viewer}\label{Sec:GLViewer}
+The interactive OpenGL viewer renders the same scene as the canvas,
+with proper hidden-surface removal, transparency and lighting.
+It can be rotated, zoomed and configured with the mouse and its menus.
+A few practical remarks:
+\begin{itemize}
+\item
+When opening a GL viewer manually from the canvas menu
+(``View With \(\to\) OpenGL''), ROOT opens it on the \emph{most recently
+used} pad, which is not necessarily the canvas whose menu was clicked.
+Click inside the target canvas first to make it the current pad.
+This pitfall does not arise with the automatically opened viewer.
+\item
+To retrieve the viewer in a program (after the plot calls and, since the
+viewer opens on the first event-loop iteration, after processing events),
+use
+\begin{lstlisting}
+gSystem->ProcessEvents();
+TGLViewer* glv = static_cast<TGLViewer*>(canvas->GetViewer3D());
+\end{lstlisting}
+The camera can then be steered programmatically, for instance
+\begin{lstlisting}
+glv->SetCurrentCamera(TGLViewer::kCameraPerspXOY);  // look at the x-y plane
+glv->CurrentCamera().RotateRad(0.3, -0.4);          // tilt (h, v in rad)
+\end{lstlisting}
+The viewpoint is kept when the scene is updated
+(\textit{e.\,g.} between the frames of an animation).
+\item
+Snapshots of the GL viewer can be saved with
+\begin{lstlisting}
+glv->SavePicture("snapshot.png");
+\end{lstlisting}
+Use a pixel format (png, jpg): these capture the screen rendering.
+Vector formats (pdf, eps) are exported through \texttt{gl2ps}, which does
+not support transparency -- semi-transparent volumes come out opaque.
+\item
+The GL viewer draws the electron/ion markers of
+\texttt{ViewDrift} (snapshot mode) as spheres whose size is interpreted in
+the units of the scene. In a scene laid out in cm, the markers are
+oversized (or, below a minimum size, invisible);
+use \(\mu\)m display units
+(\texttt{EnableAutoLengthUnit} on the view that establishes the scene)
+and set the marker size in \(\mu\)m via
+\texttt{ViewDrift::SetCollisionMarkerSize} (the sphere radius is half the
+marker size).
+\end{itemize}
+
+\section{Animations}\label{Sec:Animations}
+The drift-line and field viewers are suited for making animations:
+content drawn by a previous call of the same plot method is replaced,
+while everything else on the canvas (\textit{e.\,g.} the geometry or mesh)
+stays. The basic pattern is to draw the static parts once, and to update the
+time-dependent content in a loop:
+\begin{lstlisting}
+meshView.Plot3d();                        // static scene, drawn once
+for (unsigned int i = 0; i < nFrames; ++i) {
+  driftView.Clear();
+  // ... advance the simulation to the next time step
+  // (e.g. using SetTimeWindow and ResumeAvalanche) ...
+  driftView.Plot3d(false, false, true);   // replaces the previous markers
+  canvas->Update();
+  gSystem->ProcessEvents();
+  glv->SavePicture(Form("frames/frame_%03u.png", i));
+}
+\end{lstlisting}
+The frames can then be combined into a movie with an external tool
+(\textit{e.\,g.} \texttt{ffmpeg}).
+Two complete examples are available in \texttt{Examples/GemMovie}:
+\texttt{gem\_movie.C} renders a two-dimensional animation of an electron
+avalanche in a GEM by saving the canvas frame by frame
+(which also works in batch mode), and \texttt{gem\_movie3d.C} renders the
+same animation in three dimensions, exporting the frames from the GL viewer
+as in the pattern above.

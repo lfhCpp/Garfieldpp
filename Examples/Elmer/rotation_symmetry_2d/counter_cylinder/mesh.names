@@ -1,0 +1,5 @@
+! ----- names for bodies -----
+$ GasFill = 1
+! ----- names for boundaries -----
+$ Anode = 100
+$ Cathode = 101

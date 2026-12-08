@@ -1,0 +1,1155 @@
+On a phenomenological level, 
+the drift of charge carriers under the influence of an 
+electric field \(\mathbf{E}\) and a magnetic field \(\mathbf{B}\) 
+is described by the first order equation of motion
+\begin{equation}\label{Eqn:FirstOrderEquationOfMotion}
+  \dot{\mathbf{r}} = 
+  \mathbf{v}_{\text{d}}\bigl(\mathbf{E}\left(\mathbf{r}\right), 
+                             \mathbf{B}\left(\mathbf{r}\right)\bigr),
+\end{equation}
+where \(\mathbf{v}_{\text{d}}\) is the drift velocity. 
+For the solution of \eqref{Eqn:FirstOrderEquationOfMotion}, 
+two methods are available in Garfield++:
+\begin{itemize}
+  \item
+  Runge-Kutta-Fehlberg integration (\texttt{DriftLineRKF}), and
+  \item
+  Monte Carlo integration (\texttt{AvalancheMC}).
+\end{itemize}
+\texttt{DriftLineRKF} computes a single, deterministic drift
+line and provides analytic estimates of the multiplication, loss, and arrival-time spread along it; it is fast and well suited to calculations in 
+smooth fields. 
+\texttt{AvalancheMC} integrates the same equation of motion
+stochastically, adding diffusion explicitly and following each charge
+carrier individually. It is the appropriate choice when the spatial development of the electron trajectories and fluctuations are of interest but microscopic tracking is not available.
+
+Both classes obtain the transport parameters (drift velocity, Townsend
+coefficient, and attachment coefficient) from the \texttt{Sensor}.
+If one of the components provides a map of the respective quantity
+(for instance imported from a TCAD device simulation), the value is
+taken from this map; otherwise it is looked up in the \texttt{Medium}
+at the local electric (and magnetic) field.
+Preferring a component-provided map is the default behaviour; it can be
+switched on or off separately for each coefficient using
+\begin{lstlisting}
+void EnableVelocityMap(const bool on = true);
+void EnableTownsendMap(const bool on = true);
+void EnableAttachmentMap(const bool on = true);
+\end{lstlisting}
+
+For accurate simulations of electron trajectories
+in small-scale structures 
+(with characteristic dimensions comparable to the electron mean free path),
+and also for detailed calculations of ionisation and excitation processes, 
+transporting electrons on a microscopic level -- 
+\textit{i.\,e.} based on the second-order equation of motion --
+is the method of choice. 
+Microscopic tracking of electrons is dealt with by the class
+\texttt{AvalancheMicroscopic}.
+
+All of the transport classes have a function
+\begin{lstlisting}
+void Print();
+\end{lstlisting}
+which prints the settings a drift line or avalanche is calculated with:
+the stepping, the physics that is switched on, whether the transport
+parameters are taken from the medium or from a map, the signal options,
+and the cuts. It is worth calling once after setting up a simulation,
+and it is the quickest way of finding out whether an option one meant to
+set has taken effect.
+
+\section{Runge-Kutta-Fehlberg integration}
+\begin{table}
+\centering
+\caption{Coefficients of the Runge-Kutta-Fehlberg formula \cite{StoerBulirsch}.}
+\label{Tab:CoefficientsRKF}
+\begin{tabular}{c c c c} 
+\toprule
+                   & \multicolumn{3}{c}{$\beta_{k,i}$} \\
+\diagbox{$k$}{$i$} & 0 & 1 & 2 \\
+\midrule
+1 & $\frac{1}{4}$ \\
+2 & $\frac{-189}{800}$ & $\frac{729}{800}$ \\
+3 & $\frac{214}{891}$ & $\frac{1}{33}$ & $\frac{650}{891}$ \\
+\bottomrule
+\end{tabular}
+\quad
+\begin{tabular}{c c c}
+\toprule
+$k$ & $C_{I,k}$ & $C_{II,k}$ \\
+\midrule
+0 & $\frac{214}{891}$ & $\frac{533}{2106}$ \\  
+1 & $\frac{1}{33}$    & \\
+2 & $\frac{650}{891}$ & $\frac{800}{1053}$ \\ 
+3 &                   & $\frac{-1}{78}$ \\ 
+\bottomrule
+\end{tabular}
+\end{table}
+This method, implemented in the class \texttt{DriftLineRKF}, 
+calculates a drift line by iterating over the following steps.
+\begin{enumerate}
+  \item
+  Given a starting point $\mathbf{x}_{0}$, the velocity at the starting point, 
+  and a time step $\Delta{t}$, 
+  compute two estimates of the step to the next point on the drift line, 
+  \begin{itemize}
+    \item
+      $\boldsymbol{\Delta{v}}_{\text{I}} = \sum\limits_{k=0}^{2}C_{\text{I}, k}\mathbf{v}_{d}\left(\mathbf{x}_{k}\right)$, accurate to second order, and
+    \item
+      $\boldsymbol{\Delta{v}}_{\text{II}} = \sum\limits_{k=0}^{3}C_{\text{II}, k}\mathbf{v}_{d}\left(\mathbf{x}_{k}\right)$, accurate to third order.
+  \end{itemize}
+  These two estimates are based on the drift velocity at the starting point 
+  and the velocity at three new locations
+  \begin{equation*} 
+  \mathbf{x}_{k} = \mathbf{x}_{0} + \Delta{t}\sum\limits_{i = 0}^{k - 1}\beta_{k,i}\mathbf{v}_{d}\left(\mathbf{x}_{i}\right).
+  \end{equation*}
+  The values of the coefficients are shown in Table~\ref{Tab:CoefficientsRKF}. 
+  \item
+  The time step is updated by comparing the second and third order estimates 
+  with the requested accuracy
+  \begin{equation*}
+    \Delta{t}' = \sqrt{\frac{\varepsilon\Delta{t}}{\left|
+      \boldsymbol{\Delta{v}}_{\text{I}} - \boldsymbol{\Delta{v}}_{\text{II}}\right|}}.
+  \end{equation*}
+  \item
+  The step is repeated if
+  \begin{itemize}
+    \item
+    the time step shrinks by more than a factor five,
+    \item
+    the step size exceeds the maximum step length allowed (if such a limit is set),
+  \end{itemize}
+  \item
+  The position is updated with the second order estimate.
+  \item
+  The velocity is updated according to the end-point velocity of the step, 
+  which is one of the three velocity vectors that were computed under 1.
+\end{enumerate}
+The initial time step is estimated using 
+$\Delta{t} = \varepsilon / \left|\mathbf{v}_{d}\left(\mathbf{x}_{0}\right)\right|$.
+The parameter $\varepsilon$ used in this initial estimate and in step 2 of the above 
+algorithm, can be set using
+\begin{lstlisting}
+void SetIntegrationAccuracy(const double eps);
+\end{lstlisting} 
+
+When traversing a large area with a very smooth field, the step size becomes large. 
+If this is not desired, for instance because there is a fine structure behind the 
+smooth area, then one should limit the step size using
+\begin{lstlisting}
+void SetMaximumStepSize(const double ms);
+\end{lstlisting}
+The maximum step size is recommended to be of order $1/10 - 1/20$ 
+of the distance to be traversed. The default behaviour (no limit on the step size) 
+can be reinstated using
+\begin{lstlisting}
+void UnsetMaximumStepSize();
+\end{lstlisting}
+
+By default, the drift line calculation is aborted if the drift line makes a bend 
+sharper than 90$^{\circ}$. Such bends rarely occur in smooth fields; 
+the most common case is a drift line that tries to cross a saddle point. 
+This check can be switched on or off using
+\begin{lstlisting}
+void RejectKinks(const bool on = true);
+\end{lstlisting} 
+
+During the evaluation of the velocities $\mathbf{v}_{d}\left(\mathbf{x}_{k}\right)$
+for the next step, checks are made to ensure that none of the probe points 
+$\mathbf{x}_{k}$ are outside the active area and that no wire was crossed.
+If a wire has been crossed during the step, another algorithm for stepping towards 
+a wire takes over. The stepping towards the wire also starts when 
+the distance between the particle position and a wire is less than
+$n$ times the wire radius. The factor $n$ 
+(``trap radius'') can be set in \texttt{ComponentAnalyticField} when defining the wire. 
+If one of the points along the step is outside the active area,
+the drift line is terminated by doing a last linear step towards the boundary.
+
+Drift line calculations are started using 
+\begin{lstlisting}
+bool DriftElectron(const double x0, const double y0, const double z0, const double t0, const std::size_t w = 1);
+bool DriftHole(const double x0, const double y0, const double z0, const double t0, const std::size_t w = 1);
+bool DriftIon(const double x0, const double y0, const double z0, const double t0, const std::size_t w = 1);
+\end{lstlisting}
+\begin{description}
+  \item[x0, y0, z0, t0] initial position and time
+  \item[w] weight (multiplicity)
+\end{description}
+
+The function 
+\begin{lstlisting}
+bool DriftPositron(const double x0, const double y0, const double z0, const double t0, const std::size_t w = 1);
+\end{lstlisting}
+computes an electron drift line, but assuming that the electron has positive charge 
+(which can be useful for determining isochrons). Analogously, the function
+\begin{lstlisting}
+bool DriftNegativeIon(const double x0, const double y0, const double z0, const double t0, const std::size_t w = 1);
+\end{lstlisting}
+computes an ion drift line, assuming that the ion has negative charge.
+% Note that the drift velocity vector is not anti-symmetric under charge inversion 
+% if there is a non-zero E-perpendicular component of the B field.
+
+%After calculating a drift line, the multiplication and loss factors 
+%\begin{equation*}
+%  \exp\left(\int\alpha\text{d}s\right), \exp\left(-\int\eta\text{d}s\right)
+%\end{equation*}
+%can be obtained. Here \(\alpha\) is the Townsend coefficient, the mean number of ionising collisions per unit drift length, and \(\eta\) the attachment coefficient, the mean number of attachment events per unit length.
+%These factors along the drift line can be obtained using
+%\begin{lstlisting}
+%double GetGain(const double eps = 1.e-4) const;
+%double GetLoss(const double eps = 1.e-4) const;
+%\end{lstlisting}
+%Both functions use an adaptive Simpson-style integration.
+
+%Similarly,
+The function
+\begin{lstlisting}
+double GetArrivalTimeSpread(const double eps = 1.e-4) const;
+\end{lstlisting}
+\begin{description}
+  \item[eps] parameter determining the accuracy of the integration.
+\end{description}
+computes the $\sigma$ of the arrival time distribution for the most recent drift line by 
+integrating the square of the ratio of longitudinal diffusion coefficient
+to drift velocity along the drift line path,
+\begin{equation*}
+  \sigma^{2} = \int\left(D_{L}/v_{\text{D}}\right)^2\,\text{d}s.
+\end{equation*}
+
+The points along the most recent drift line are accessible through the functions
+\begin{lstlisting}
+size_t GetNumberOfDriftLinePoints() const;
+void GetDriftLinePoint(const size_t i, double& x, double& y, double& z, double& t) const;
+\end{lstlisting}
+\begin{description}
+  \item[i] index of the point.
+  \item[x, y, z, t] coordinates and time of the point. 
+\end{description}
+If one is simply interested in the end point and status flag of the 
+current drift line, the function
+\begin{lstlisting}
+void GetEndPoint(double& x, double& y, double& z, double& t, int& st) const;
+\end{lstlisting}
+can be used. A list of the status codes 
+is given in Table~\ref{Tab:DriftLineStatusCodes}.
+
+By default, the induced current is calculated for each drift line.
+This can be activated or deactivated using
+\begin{lstlisting}
+void EnableSignalCalculation(const bool on = true);
+\end{lstlisting}
+
+For electron drift lines, multiplication is by default taken into account in the signal 
+calculation. For this purpose, after calculating a drift line
+the number of electrons and ions at each point of the line is calculated 
+by integrating the Townsend and attachment coefficient along the line. 
+For a given starting point, 
+the number of electrons at the end of the drift line is thus given by 
+\begin{equation*}
+  n_{e} = \exp\left(\int\left(\alpha - \eta\right)\text{d}s\right).
+\end{equation*}
+The multiplication factor can be set explicitly using
+\begin{lstlisting}
+void SetGainFluctuationsFixed(const double gain = -1.);
+\end{lstlisting}
+\begin{description}
+  \item[gain] multiplication factor to be used. 
+  If the provided value is $< 1$, the multiplication factor 
+  obtained by integrating $\alpha - \eta$ along the 
+  drift line is used instead (as is the default).
+\end{description} 
+Using 
+\begin{lstlisting}
+EnableAvalanche(const bool on);
+\end{lstlisting}
+the simulation of avalanches for electron drift lines can be switched on or off. 
+
+In order to take fluctuations of the avalanche size into account in 
+the signal calculation, the number of electrons in the avalanche 
+can be sampled from a P\'olya distribution \cite{Alkhazov1970}
+\begin{equation*}
+ \overline{n}P_{n} = \frac{\left(\theta + 1\right)^{\theta + 1}}{\Gamma\left(\theta + 1\right)}\left(\frac{n}{\overline{n}}\right)^{\theta}\text{e}^{-\left(\theta + 1\right)n/\overline{n}},
+\end{equation*}
+where $P_{n}$ is the probability that the avalanche comprises $n$ electrons, 
+$\overline{n}$ is the mean avalanche size, and $\theta$ is a parameter 
+controlling the shape of the distribution. For $\theta = 0$ one obtains an 
+exponential distribution, while with increasing $\theta$ the distribution becomes 
+more and more ``rounded''. The simulation of gain fluctuations can be enabled using 
+the function 
+\begin{lstlisting}
+void SetGainFluctuationsPolya(const double theta, const double mean = -1., const bool quiet = false);
+\end{lstlisting}
+\begin{description}
+  \item[theta] shape parameter $\theta$ of the P\'olya distribution.
+  \item[mean] mean avalanche size $\overline{n}$. 
+  If the provided value is $< 1$, the multiplication factor 
+  obtained by integrating $\alpha - \eta$ along the 
+  drift line is used instead (as is the default).
+\end{description}
+
+By default, \texttt{DriftLineRKF} also simulates the ion tail, \textit{i. e.} the signal due to the ions created in an avalanche, provided that the drift medium has ion mobility data.
+Using the function
+\begin{lstlisting}
+EnableIonTail(const bool on);
+\end{lstlisting}
+the simulation of the ion tail can be switched on or off explicitly.
+
+The signal component due to negative ions created in the avalanche is not simulated by default, and needs to be requested explicitly using
+\begin{lstlisting}
+EnableNegativeIonTail(const bool on = true);
+\end{lstlisting}
+
+\section{Monte Carlo integration}\label{Sec:DriftLineMC}
+In the class \texttt{AvalancheMC}, Eq.~\eqref{Eqn:FirstOrderEquationOfMotion}
+is integrated in a stochastic manner:
+\begin{itemize}
+  \item
+  a step of length \(\Delta{s} = v_{\text{d}}\Delta{t}\) 
+  in the direction of the
+  drift velocity \(\mathbf{v}_{\text{d}}\) 
+  at the local electric and magnetic field is calculated (with either the 
+  time step \(\Delta{t}\) or the distance \(\Delta{s}\) 
+  being specified by the user);
+  \item
+   a random diffusion step
+   is sampled from three uncorrelated Gaussian distributions
+   with standard deviation \(\sigma_{L} = D_{L}\sqrt{\Delta{s}}\)
+   for the component parallel to the drift velocity and
+   standard deviation
+   \(\sigma_{T} = D_{T}\sqrt{\Delta{s}}\) for the two
+   transverse components;
+   here \(D_{L}\) and \(D_{T}\) are the longitudinal and transverse diffusion coefficients supplied by the \texttt{Medium};
+   \item
+   the two steps are added vectorially and the location is updated.
+\end{itemize}
+The functions for setting the step size are
+\begin{lstlisting}
+void SetTimeSteps(const double d = 0.02);
+void SetDistanceSteps(const double d = -1.);
+\end{lstlisting}
+In the first case the integration is done
+using fixed time steps (default: 20\,ps),
+in the second case using fixed distance steps.
+If \texttt{SetDistanceSteps} is called without an argument (or with a
+negative one), which is the default, the step size is chosen
+automatically at each point as the smaller of
+\begin{itemize}
+  \item the components' hint: the element or cell size of field maps and
+  grids, the smallest distance between electrodes of an analytic field,
+  the boundary element size of the neBEM components, the thinnest layer of
+  a parallel-plate component, a quarter of the smallest dimension of the
+  solids of a geometry; a \texttt{ComponentUser} takes a function via
+  \texttt{SetStepSizeHint};
+  \item the distance over which the field does a few eV of work on the
+  carrier: a hundred collision times $\tau = m v_{d} / (q E)$ times the
+  drift velocity for electrons and holes (about 1\,\textmu{m} in the bulk
+  of a silicon sensor and 0.2\,\textmu{m} in its gain layer, a few
+  \textmu{m} in a GEM hole or RPC gap), and $100\,kT / (q E)$ for ions
+  (26\,\textmu{m} at 1\,kV/cm).
+\end{itemize}
+Where neither is defined (\eg in a field-free region), the step is a
+hundredth of the smallest dimension of the drift area, and
+10\,\textmu{m} if not even that is known.
+If a positive argument is given but is too small, it
+falls back to the same default of 10\,\textmu{m}.
+The step length must be smaller than the thinnest structure of the
+field along the drift path, such as the multiplication layer of an
+LGAD: a layer that lies entirely within a step is not seen by the
+field evaluations at the step ends and may be missed altogether.
+
+
+The end point of a step is calculated using a second-order
+predictor--corrector (Heun) method. The straight-line end point
+$\mathbf{x}_{p} = \mathbf{x}_{0} + \Delta{t}\mathbf{v}_{d}\left(\mathbf{x}_{0}\right)$
+serves as predictor, and the step is then made along the mean of the drift
+velocities at its two ends,
+\begin{equation*}
+  \mathbf{x}_{1} = \mathbf{x}_{0} + \frac{\Delta{t}}{2}\left[\mathbf{v}_{d}\left(\mathbf{x}_{0}\right) + \mathbf{v}_{d}\left(\mathbf{x}_{p}\right)\right].
+\end{equation*}
+The distance between predictor and corrector is used as an estimate of the
+local error of the step. If it exceeds a tolerance -- a fraction
+\texttt{eps} of the step length, but never less than a tenth of the
+diffusion step -- the step is retried with a smaller $\Delta{t}$.
+The tolerance can be set using
+\begin{lstlisting}
+void SetStepAccuracy(const double eps = 0.01);
+\end{lstlisting}
+Where the field is discontinuous (a step in the field between the two
+ends of the step, as at the edge of a gain layer), no tolerance can be
+met; the discontinuity is then located by bisection and the step is taken
+with the drift velocity of either side over its own part of the step.
+
+If the electric field or drift speed is zero, the algorithm switches 
+to diffusion-only steps based on the low-field mobility.
+%drawing Gaussian-distributed random steps in all three directions.
+%In case of fixed time steps $\Delta{t}$, the $\sigma$ of the 
+%Gaussian distribution is given by $\sqrt{2D\Delta{t}}$.
+%In case of fixed distance steps $\Delta{s}$, we take $\sigma = \Delta{s}$ 
+%and calculate the corresponding time step using 
+%$\Delta{t} = \sigma^2/\left((2D\right)$. In case of ``collision'' steps, 
+%we calculate $\sigma$ using $\sigma = n D / v_{\text{th}}$, where 
+%$v_{\text{th}} = \sqrt{2 k_{\text{B}}T / m}$ is the thermal velocity, 
+%and subsequently determine the corresponding time step as in the case of 
+%fixed distance steps.
+%Note that the diffusion coefficient $D$ used here has dimensions 
+%$\text{cm}^2/\text{ns}$.
+
+Drift line calculations are started using 
+\begin{lstlisting}
+bool DriftElectron(const double x, const double y, const double z, const double t, const std::size_t w = 1);
+bool DriftHole(const double x, const double y, const double z, const double t, const std::size_t w = 1);
+bool DriftIon(const double x, const double y, const double z, const double t, const std::size_t w = 1);
+\end{lstlisting}
+\begin{description}
+  \item[x, y, z, t] initial position and time
+  \item[w] weight (multiplicity), see Sec.~\ref{Sec:SuperParticles}
+\end{description}
+The trajectory can be retrieved using \texttt{GetElectrons()}
+(and the analogous functions \texttt{GetHoles()} and \texttt{GetIons()}
+for holes and ions), described below.
+
+The calculation of an avalanche initiated by an electron, 
+a hole or an electron-hole pair is done using
+\begin{lstlisting}
+bool AvalancheElectron(const double x, const double y, const double z,
+                       const double t, const bool hole = false,
+                       const std::size_t w = 1);
+bool AvalancheHole(const double x, const double y, const double z,
+                   const double t, const bool electron = false,
+                   const std::size_t w = 1);
+bool AvalancheElectronHole(const double x, const double y, const double z,
+                           const double t, const std::size_t w = 1);
+\end{lstlisting}
+The flags \texttt{hole} and \texttt{electron} specify whether the
+drift and multiplication of the holes/ions (electrons) created in the
+avalanche should be simulated.
+%In case of gas-based detectors, only \texttt{AvalancheElectron} with
+%\texttt{hole = false} is meaningful.
+
+Multiplication and attachment along each drift step are sampled on
+substeps, chosen such that the ionisation (attachment) integral per
+substep does not exceed a maximum value (default: 0.01),
+with electron-hole pairs created at positions sampled within a substep.
+The bound can be adjusted using
+\begin{lstlisting}
+void SetGainStepMax(const double eps);
+\end{lstlisting}
+Smaller values improve the resolution of the sampled creation positions
+at the expense of computing time.
+
+The trajectories of the electrons in the avalanche can be 
+retrieved using
+\begin{lstlisting}
+const std::vector<EndPoint>& GetElectrons() const;
+\end{lstlisting}
+where \texttt{EndPoint} is a \texttt{struct} containing an integer status code indicating why the tracking of the electron was stopped and a vector of points along the drift line:
+\begin{lstlisting}
+struct EndPoint {
+  int status;
+  std::vector<Point> path;
+  std::size_t weight{0};
+};
+\end{lstlisting}  
+Analogous functions are available for holes and (positive and negative) ions.
+%In the following snippet of code we print the status code and the last point on the drift line for each electron in the avalanche.
+
+For debugging purposes, attachment and diffusion can be switched off by
+passing \texttt{false} to
+\begin{lstlisting}
+void EnableAttachment(const bool on = true);
+void EnableDiffusion(const bool on = true);
+\end{lstlisting}
+
+With diffusion enabled, a carrier close to an absorbing boundary can
+cross it and return within a single step, which is not visible if only
+the step end points are checked. Using
+\begin{lstlisting}
+void EnableBrownianBridge(const bool on = true);
+\end{lstlisting}
+such within-step exits through the (axis-aligned) boundaries of the
+sensor area are sampled. Conditional on the end points, the diffusive
+motion within a step is a Brownian bridge, and the probability that
+it has crossed a planar boundary located at perpendicular distances
+$d_0$ and $d_1$ from the start and end point of the step follows from
+the reflection principle,
+\begin{equation}
+  P_{\text{exit}} = \exp\left(-\frac{2 d_0 d_1}{\sigma_n^2}\right),
+\end{equation}
+where $\sigma_n^2$ is the variance of the diffusion accumulated over
+the step, projected on the boundary normal
+\cite{Gobet2000,Gobet2001,Peters2002}. If an exit is sampled, the
+carrier is terminated on the boundary, at a fraction
+$d_0 / \left(d_0 + d_1\right)$ of the step. This makes the absorption
+probability independent of the step size, which is relevant for
+first-passage sensitive observables,
+\eg the gain of a multiplication layer at the sensor surface.
+Multiplication accrued on the exit step is truncated at the sampled
+exit; near a boundary where the carriers multiply, the step size
+should be chosen such that the ionisation integral per step remains
+small ($\alpha h \lesssim 0.1$).
+Note that a carrier started within a diffusion length of an absorbing
+boundary is likely to be absorbed before it drifts away (for a start
+at distance $z_0$, with probability $\exp(-2 z_0 / D_L^2)$, where $D_L$
+is the longitudinal diffusion coefficient); a seed placed directly on
+an electrode therefore rarely survives when this option is on.
+
+A carrier can also ``tunnel'' through a thin non-active region
+(\eg the rim of a GEM hole or an electrode edge) if a step straddles
+it, since only the end points of a step are checked. Components can
+reconstruct the interfaces between active and non-active regions as
+panels (\texttt{EnableInterfaceCrossings}, see
+Chap.~\ref{Chap:Components}): field maps from the element faces,
+components with an attached geometry from the surfaces of the solids,
+and \texttt{ComponentNeBem2d} from its conducting segments and
+region edges. If enabled, every drift step is checked against these
+interfaces and the drift line is terminated at the boundary if the
+step has crossed a non-active region; the same check is applied by
+\texttt{DriftLineRKF} and \texttt{AvalancheMicroscopic} (where it
+can be switched off using
+\texttt{AvalancheMicroscopic::EnableInterfaceCrossings(false)} if
+the per-collision queries are not worth the cost). Note that
+this also covers electrodes of zero thickness (\eg a thin strip or
+mesh described by line segments), which the end points of a step can
+never detect, irrespective of the step length.
+
+The number of steps of a single drift line is bounded
+(default: $10^{6}$); a line exceeding the bound is abandoned with a
+warning, since a drift line that fails to terminate would otherwise
+loop and grow without bound. The limit can be adjusted using
+\begin{lstlisting}
+void SetMaxDriftSteps(const std::size_t n);
+\end{lstlisting}
+
+A time interval can be set using
+\begin{lstlisting}
+void SetTimeWindow(const double t0, const double t1);
+\end{lstlisting}
+\begin{description}
+  \item[t0] lower limit of the time window
+  \item[t1] upper limit of the time window 
+\end{description}
+If a time window is set, 
+only charge carriers with a time coordinate \(t \in \left[t_{0}, t_{1}\right]\) 
+are tracked. If the time coordinate of a particle crosses the upper limit, 
+it is stopped and assigned the status code -17.
+Slicing the calculation into time steps can be useful for instance 
+for making a movie of the avalanche evolution 
+or for calculations involving space charge. 
+Another useful function for that purpose is
+\begin{lstlisting}
+bool ResumeAvalanche(const bool electron = true, const bool hole = true);
+\end{lstlisting}
+\begin{description}
+  \item[electron,hole] flags selecting whether to simulate the electron (hole) component of the avalanche
+\end{description}
+which instructs \texttt{AvalancheMC} to continue the avalanche simulation 
+from the most recent set of end points.
+Before calling \texttt{ResumeAvalanche}, one can ``manually'' add 
+electrons, holes, or ions to the list of charge carriers to be transported. 
+\begin{lstlisting}
+void AddElectron(const double x, const double y, const double z, const double t, const std::size_t w = 1);
+void AddHole(const double x, const double y, const double z, const double t, const std::size_t w = 1);
+void AddIon(const double x, const double y, const double z, const double t, const std::size_t w = 1);
+\end{lstlisting} 
+
+The time window can be removed using
+\begin{lstlisting}
+void UnsetTimeWindow();
+\end{lstlisting}
+
+The function 
+\begin{lstlisting}
+void EnableAvalancheSizeLimit(const std::size_t size);
+\end{lstlisting}
+sets an upper limit to the number of electrons in an avalanche. 
+
+\section{Microscopic tracking}\label{Sec:MicroscopicTracking}
+In the microscopic tracking approach -- implemented at present only for electrons --
+a particle is followed from collision to collision. As input, it requires 
+a table of the collision rates $\tau^{-1}_{i}\left(\epsilon\right)$ for each 
+scattering process $i$ as function of the electron energy $\epsilon$. 
+For gases, these data are provided by the class \texttt{MediumMagboltz}.
+Between collisions, an electron is traced on a classical vacuum trajectory 
+according to the local electric (and optionally magnetic) field. 
+The duration $\Delta{t}$ of a free-flight step is controlled by the 
+total collision rate 
+$\tau^{-1}\left(\epsilon\right) = 
+\sum_{i}\tau^{-1}_{i}\left(\epsilon\right)$.
+The sampling of $\Delta{t}$ of a free-flight step is done using the 
+``null-collision'' method \cite{Skullerud1968}, which accounts for 
+the change in electron energy during the step. 
+After the step, the energy, direction, and position of the electron 
+are updated and the scattering process to take place is sampled based 
+on the relative collision rates at the new energy $\epsilon'$.
+The energy and direction of the electron are subsequently updated 
+according to the type of collision.
+
+In Garfield++, the microscopic tracking method is implemented in the class 
+\texttt{AvalancheMicroscopic}. A calculation is started by means of
+\begin{lstlisting}
+bool AvalancheElectron(const double x, const double y, const double z,
+                       const double t, const double e,
+                       const double dx = 0., const double dy = 0., const double dz = 0.,
+                       const std::size_t w = 1);
+\end{lstlisting}
+\begin{description}
+  \item[x, y, z, t] initial position and time
+  \item[e] initial energy (eV)
+  \item[dx, dy, dz] initial direction
+  \item[w] weight (multiplicity) of the electron, see Sec.~\ref{Sec:SuperParticles}
+\end{description}
+If the length of the direction vector is zero, 
+the initial direction is randomized.
+
+After the calculation is finished, the number of electrons 
+(\texttt{ne}) and ions (\texttt{ni})  
+produced in the avalanche can be retrieved using
+\begin{lstlisting}
+void GetAvalancheSize(int& ne, int& ni) const;
+\end{lstlisting}
+Information about the ``history'' of each avalanche electron can be retrieved using
+\begin{lstlisting}
+const std::vector<Electron>& GetElectrons() const;
+\end{lstlisting}
+where \texttt{Electron} is a \texttt{struct} containing an integer status code indicating why the simulation of the electron drift line was terminated, a vector of points along the trajectory and the total path length. 
+\begin{lstlisting}
+struct Electron {
+  int status = 0;
+  std::vector<Point> path;
+  std::size_t weight{1};
+  double pathLength = 0.;
+};
+\end{lstlisting}
+A list of status codes is given in Table~\ref{Tab:DriftLineStatusCodes}.
+The \texttt{Point} objects contain the location (\texttt{x, y, z}), time (\texttt{t}), kinetic energy (\texttt{energy}), and direction vector (\texttt{kx, ky, kz}) of the electron.
+
+The function
+\begin{lstlisting}
+bool DriftElectron(const double x, const double y, const double z, const double t,
+                   const double e, const double dx, const double dy, const double dz,
+                   const std::size_t w = 1);
+\end{lstlisting}
+traces only the initial electron but not the secondaries 
+produced along its drift path 
+(the input parameters are the same as for \texttt{AvalancheElectron}).
+
+\begin{table}
+  \centering
+  \caption{Status codes for the termination of drift lines.}
+  \label{Tab:DriftLineStatusCodes}
+  \begin{tabular}{r l}
+    \toprule
+    status code &  meaning\\
+    \midrule
+     -1 & particle left the drift area        \\
+     -3 & calculation abandoned (error, should not happen) \\
+     -5 & particle not inside a drift medium  \\
+     -7 & attachment                          \\
+     -8 & sharp kink (only for RKF)           \\
+    -16 & energy below transport cut          \\
+    -17 & outside the time window             \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The electron energy distribution can be extracted in the following way:
+\begin{lstlisting}
+AvalancheMicroscopic aval;
+// Make a histogram (100 bins between 0 and 100 eV).
+TH1F hEnergy("hEnergy", "Electron energy", 100, 0., 100.);
+// Pass the histogram to the avalanche class.
+aval.EnableElectronEnergyHistogramming(&hEnergy);
+\end{lstlisting} 
+After each collision, 
+the histogram is filled with the current electron energy. 
+
+If the sensor has a non-zero magnetic field, \texttt{AvalancheMicroscopic} 
+will by default use a more complicated stepping algorithm which takes
+the effect of the $B$ field on the electron trajectory into account.
+In order to explicitly switch the use of magnetic fields on or off 
+one can use the function
+\begin{lstlisting}
+void EnableMagneticField(const bool on);
+\end{lstlisting}
+
+The default stepping algorithm evaluates the electric field only at the start of a free-flight step, assuming that it is constant throughout the step. This is an exact solution for uniform fields, and usually a good approximation if the electric field does not change drastically over a step.
+To improve the accuracy of the free-flight calculation, in particular at low gas pressure, a stepping algorithm based on Runge-Kutta-Nystr\"om integration can be requested using 
+\begin{lstlisting}
+void EnableRKNSteps(const bool on = true);
+\end{lstlisting}
+The error tolerance and minimum step size in the algorithm can be set using
+\begin{lstlisting}
+void SetRKNTolerance(const double sTol = 1.e-10,
+                     const double sMinStep = 1.e-5);
+\end{lstlisting}
+
+Using 
+\begin{lstlisting}
+void EnableAvalancheSizeLimit(const std::size_t size);
+\end{lstlisting}
+an upper limit to the size of an electron avalanche can be imposed.
+After the avalanche has reached the specified max. size, 
+no further secondaries are added to the stack of electrons to be transported.  
+
+Like in \texttt{AvalancheMC} a time window can be set/unset using
+\begin{lstlisting}
+void SetTimeWindow(const double t0, const double t1);
+void UnsetTimeWindow();
+\end{lstlisting}
+
+An energy threshold for transporting electrons can be applied using 
+\begin{lstlisting}
+void SetElectronTransportCut(const double cut);
+\end{lstlisting}
+\begin{description}
+  \item[cut] energy threshold (in eV)
+\end{description}
+The tracking of an electron is aborted if its energy falls below the 
+transport cut. This option can be useful for \(\delta\) electron studies in 
+order to stop the calculation once the energy of an electron 
+is below the ionization potential of the gas. 
+The transport cut can be removed by setting the threshold to a negative value.
+By default, no cut is applied.
+
+In order to extract information from the avalanche on a collision-by-collision basis, a number of callback functions (``user handles'') can be registered, at three granularities: before every free-flight step, at every real (as opposed to null) collision, and at attachment, ionisation, or inelastic collisions individually. Each is registered with a \texttt{SetUserHandle...} function and removed with the corresponding \texttt{UnsetUserHandle...}; the step handler and one representative per-type handler are shown below.
+\begin{lstlisting}
+void SetUserHandleStep(std::function<void(double x, double y, double z,
+                                          double t, double e,
+                                          double dx, double dy, double dz,
+                                          bool hole)> f);
+void SetUserHandleIonisation(std::function<void(double x, double y, double z,
+                                                double t, int type,
+                                                int level, Medium* m)> f);
+\end{lstlisting}
+A handle can be any callable object. Using a lambda that captures the variables it needs avoids having to make them global.
+If multithreading is switched on (\texttt{EnableMultithreading}), the handles are called concurrently from several worker threads and must not modify shared state without synchronisation.
+The function specified in \texttt{SetUserHandleStep} is called 
+prior to each free-flight step. 
+The parameters passed to this function are 
+\begin{description}
+  \item[x, y, z, t] 
+  position and time, 
+  \item[e]
+  energy before the step
+  \item[dx, dy, dz] 
+  direction,
+  \item[hole]
+  flag indicating whether the particle is an electron or a hole.
+\end{description}  
+The ``user handle'' function set via \texttt{SetUserHandleCollision} 
+is called every time a real collision (as opposed to a null collision) occurs.
+The ``user handle'' functions for attachment, ionisation, and inelastic collisions 
+are called each time a collision of the respective type occurs.  
+In this context, inelastic collisions also include excitations. 
+The parameters passed to these functions are 
+\begin{description}
+  \item[x, y, z, t]
+  the location and time of the collision, 
+  \item[type]
+  the type of collision (see Table~\ref{Tab:ElectronCollisionType}), 
+  \item[level]
+  the index of the cross-section term (as obtained from the \texttt{Medium}),
+  \item[m]
+   a pointer to the current \texttt{Medium}. 
+\end{description}
+In the function set using \texttt{SetUserHandleCollision}, the energy 
+and the direction vector before and after the collision are available 
+in addition. 
+
+Two further handles are available. 
+The one registered using \texttt{SetUserHandlePhoton} is called at every photon collision (provided photon transport is switched on) and receives, in addition to the location, time and energy of the photon, the type of collision (\texttt{GarfieldConstants.hh}), the index of the cross-section term or excitation level, the medium, and the weight of the photon. 
+The one registered using \texttt{SetUserHandleBoundaryCrossing} is called when a particle leaves the drift medium or the drift area, or hits a plane; it receives the type of the particle, its position, time, energy, direction and weight, and the status code.
+
+The handles discussed so far only retrieve information from the avalanche. Two others can also modify its course. They are passed a list of secondary particles (of the same type as the one returned by \texttt{Medium::ElectronCollision}) which they are free to fill in.
+\begin{lstlisting}
+void SetUserHandleDeexcitation(
+    std::function<void(double x, double y, double z, double t,
+                       int level, Medium* m, double e,
+                       std::vector<Medium::Secondary>& secondaries)> f);
+void SetUserHandlePhotonBoundaryCrossing(
+    std::function<void(double x, double y, double z, double t, double e,
+                       double dx, double dy, double dz, int status,
+                       std::vector<Medium::Secondary>& secondaries)> f);
+\end{lstlisting}
+\texttt{SetUserHandleDeexcitation} registers a handle that is called at every excitation and can be used for simulating the de-excitation of the excited state with a model of one's own. On input, the list holds the products of the de-excitation model of the medium (if there is one); the handle can extend the list, modify it, or clear it and provide its own products. Electrons in the list are treated as Penning electrons (an ion is created together with each of them), photons are tracked if photon transport is switched on. 
+
+\texttt{SetUserHandlePhotonBoundaryCrossing} registers a handle that is called when the flight of a photon is stopped by a boundary. The status code and the coordinates tell which boundary was hit and where. Electrons added to the list are injected in the avalanche at that point; this can be used, for instance, for simulating photoelectric emission from an electrode.
+
+In the following example we want to retrieve  
+all excitations happening in the avalanche.
+\begin{lstlisting}
+void userHandle(double x, double y, double z, double t,
+                int type, int level, Medium* m) {
+
+  // Check if the collision is an excitation.
+  if (type != 4) return;
+  // Do something (e. g. fill a histogram, simulate the emission of a VUV photon) 
+  ...
+} 
+
+int main(int argc, char* argv[]) {
+
+  // Setup gas, geometry, and field
+  ...
+  AvalancheMicroscopic aval;
+  ...
+  aval.SetUserHandleInelastic(userHandle);
+  double x0 = 0., y0 = 0., z0 = 0., t0 = 0.;
+  double e0 = 1.;
+  aval.AvalancheElectron(x0, y0, z0, t0, e0, 0., 0., 0.); 
+  ...
+
+}
+
+\end{lstlisting}
+ 
+\section{Super-particles}\label{Sec:SuperParticles}
+In large avalanches, 
+the number of charge carriers can become too large for each of them
+to be tracked individually. Both \texttt{AvalancheMC} and
+\texttt{AvalancheMicroscopic} therefore allow groups of \(w\)
+identical carriers (``super-particles'') to be transported together.
+The group size \(w\), referred to as the weight or multiplicity,
+can be given as the last argument of the functions starting or
+seeding a calculation
+(\texttt{AvalancheElectron}, \texttt{DriftElectron},
+\texttt{AddElectron}, \textit{etc.}) and is reported in the
+\texttt{weight} member of the structs returned by
+\texttt{GetElectrons} and its siblings.
+The avalanche size counters (\texttt{GetAvalancheSize}) always refer
+to the number of physical carriers, \textit{i.\,e.} the sum of the
+weights, while the vectors returned by \texttt{GetElectrons} \textit{etc.}
+contain one entry per group.
+
+A super-particle follows a single trajectory: all \(w\) carriers in
+the group share the same sequence of drift and diffusion steps
+(\texttt{AvalancheMC}) or the same collision history
+(\texttt{AvalancheMicroscopic}).
+In \texttt{AvalancheMC}, the stochastic processes along the path are
+nevertheless sampled at the level of the individual carriers:
+\begin{itemize}
+  \item
+  The multiplication over a step is sampled separately for each of the
+  \(w\) electrons in the group.
+  The secondaries are added to the avalanche as new groups at the
+  resolution of the parent, \textit{i.\,e.} groups of weight \(w\)
+  plus a remainder group, each with its own position sampled along
+  the step.
+  \item
+  Attachment (and, in the case of \texttt{AvalancheMC} with negative
+  ions, recombination) is sampled per carrier from a binomial
+  distribution. If only part of the group is attached, the group is
+  split: the attached carriers terminate at the current step (an
+  endpoint with status code \(-7\), whose \texttt{weight} is the
+  number of attached carriers), while the surviving carriers continue
+  as a new group.
+\end{itemize}
+In \texttt{AvalancheMicroscopic}, on the other hand, a group behaves
+like a single electron whose collision outcomes apply to all \(w\)
+carriers: secondaries inherit the weight of the parent, and an
+attachment collision terminates the whole group.
+
+%In both classes, the mean avalanche size and the mean induced signal
+%are unbiased, but the carrier-to-carrier fluctuations within a group
+%are not simulated. Weighted carriers are therefore suitable for
+%calculating average quantities and for space-charge studies, but
+%studies of fluctuations (avalanche size distributions, timing
+%resolution, efficiency) should be done with \(w = 1\).
+
+The contribution of a super-particle to the induced signal and
+charge is proportional to its weight. Note that the weight multiplies
+with the signal scaling factors
+(\texttt{SetElectronSignalScalingFactor} \textit{etc.}):
+to represent a bunch of \(n\) electrons,
+set either the weight or the scaling factor to \(n\), not both.
+
+\subsection{Merging and splitting}
+When slicing a calculation into time steps
+(using \texttt{SetTimeWindow} and \texttt{ResumeAvalanche},
+see Sec.~\ref{Sec:DriftLineMC}), the function
+\begin{lstlisting}
+void MergeParticles(int desiredNeighbours = 100, const double radius = -1.);
+\end{lstlisting}
+\begin{description}
+  \item[desiredNeighbours] target number of carriers within the
+  search radius,
+  \item[radius] search radius (in cm), see below.
+\end{description}
+can be called between two slices to coalesce nearby carriers into
+super-particles and to split up overly heavy ones, thereby keeping
+the number of tracked particles roughly constant as the avalanche
+grows. The algorithm is adopted from
+Ref.~\cite{TeunissenEbert2014}. In \texttt{AvalancheMicroscopic} only the electrons are
+merged; in \texttt{AvalancheMC} electrons, holes, and (positive and
+negative) ions are treated separately.
+Note that merging replaces the stored trajectories by one entry per
+(super-)particle; the history up to the merge is discarded.
+
+For each particle, the number of carriers within a local search
+radius is counted, and the ``optimal'' weight is defined as
+this neighbour count divided by \texttt{desiredNeighbours}.
+The search radius thus sets the scale of the density control and
+thereby the granularity of the resulting super-particles.
+It can be set explicitly using the second argument of
+\texttt{MergeParticles}. If it is left negative (default), a radius
+targeting roughly a tenfold reduction of the particle count per call
+is derived from the swarm itself (the median distance to the
+\(10\times\)\texttt{desiredNeighbours}-th nearest particle),
+capped by the local step-size hint of the sensor
+(which, for mesh-based field components, reflects the local element
+size, \textit{i.\,e.} the resolution of the field calculation).
+Particles lighter than \(2/3\) of their optimal weight are merged
+pairwise with their nearest partner in a combined position--velocity
+metric; particles heavier than \(3/2\) of their optimal weight are
+split in half (at most three times per lineage). The procedure is
+iterated until no further changes occur.
+
+The position and velocity assigned to a merged particle are
+determined by the merge scheme, set using
+\begin{lstlisting}
+void SetMergeScheme(const MergeScheme scheme);
+\end{lstlisting}
+\begin{description}
+  \item[\texttt{MergeScheme::ConserveMomentum}]
+  weighted mean of the positions and velocities of the two particles
+  (conserving the total momentum of the pair),
+  \item[\texttt{MergeScheme::ConserveEnergy}]
+  weighted mean position and velocity direction, with the speed
+  chosen such that the total kinetic energy of the pair is conserved
+  (default),
+  \item[\texttt{MergeScheme::Random}]
+  position and velocity of one of the two particles, chosen randomly
+  with probability proportional to its weight (correct on average,
+  and better at preserving the phase-space spread of the swarm).
+\end{description}
+With the averaging schemes, each merge places the new particle at the
+centroid of the pair and thus slightly contracts the spread of the
+swarm; the effect is kept small by the local search radius.
+
+In the following example, an avalanche is simulated in time slices,
+with merging between the slices.
+\begin{lstlisting}
+AvalancheMicroscopic aval;
+aval.SetSensor(&sensor);
+// Simulate the avalanche in slices of 50 ps.
+constexpr double tStep = 0.05;
+aval.SetTimeWindow(0., tStep);
+aval.AvalancheElectron(x0, y0, z0, t0, e0);
+for (unsigned int i = 1; i < nSlices; ++i) {
+  // Coalesce nearby electrons into super-particles.
+  aval.MergeParticles(100);
+  aval.SetTimeWindow(i * tStep, (i + 1) * tStep);
+  aval.ResumeAvalanche();
+}
+\end{lstlisting}
+
+\section{Grid-based avalanches}\label{Sec:AvalancheGrid}
+
+For detectors with an (approximately) uniform electric field, such as
+resistive-plate chambers, the class \texttt{AvalancheGrid} offers a fast
+way to compute the development of an avalanche and the induced signal.
+Instead of tracking individual electrons, it propagates the charge on a
+regular grid and uses avalanche statistics to determine the multiplication
+along the drift direction.
+
+After associating the class with a \texttt{Sensor} -- either using the
+constructor \texttt{AvalancheGrid(Sensor* sensor)} or the function
+\begin{lstlisting}
+void SetSensor(Sensor* sensor);
+\end{lstlisting}
+the grid is defined using
+\begin{lstlisting}
+void SetGrid(const double xmin, const double xmax, const int xsteps,
+             const double ymin, const double ymax, const int ysteps,
+             const double zmin, const double zmax, const int zsteps);
+\end{lstlisting}
+where \texttt{xmin \dots zmax} are the coordinate ranges (in cm) and
+\texttt{xsteps, ysteps, zsteps} the number of grid points along each axis.
+
+By default, the drift velocity and the Townsend and attachment coefficients
+are obtained from the \texttt{Sensor} (\ie from the \texttt{Medium} in the
+gas gap). They can also be set explicitly using
+\begin{lstlisting}
+void SetElectronVelocity(const double vx, const double vy, const double vz);
+void SetElectronTownsend(const double town);
+void SetElectronAttachment(const double att);
+\end{lstlisting}
+where the velocity components are given in cm\,/\,ns and the coefficients
+in cm\(^{-1}\). Multiplication saturates
+once the avalanche reaches a maximum size (\(1.6 \times 10^{7}\) by default),
+which can be adjusted using
+\begin{lstlisting}
+void SetMaxAvalancheSize(const double size);
+\end{lstlisting}
+
+The initial charge configuration can be set up either by adding electrons
+individually,
+\begin{lstlisting}
+void AddElectron(const double x, const double y, const double z,
+                 const double t = 0, const int n = 1);
+\end{lstlisting}
+(where \texttt{n} is the number of electrons at the given point), or by
+importing the end points of a microscopic simulation,
+\begin{lstlisting}
+void AddElectrons(AvalancheMicroscopic* avmc);
+\end{lstlisting}
+The avalanche is then computed using
+\begin{lstlisting}
+void StartGridAvalanche();
+\end{lstlisting}
+Afterwards, the initial and final number of electrons can be retrieved using
+\begin{lstlisting}
+int GetAmountOfStartingElectrons();
+int GetAvalancheSize();
+\end{lstlisting}
+
+A variant of this class, \texttt{AvalancheGridSpaceCharge}, additionally
+takes the space-charge field of the avalanche into account; the self-field is
+represented using charged rings (\texttt{ComponentChargedRing},
+see Sec.~\ref{Sec:ChargedRing}).
+
+\section{Visualizing drift lines}
+
+For plotting drift lines and tracks the class \texttt{ViewDrift} can be used.
+After attaching a \texttt{ViewDrift} object to a transport class, 
+\textit{e.~g.} using
+\begin{lstlisting}
+void AvalancheMicroscopic::EnablePlotting(ViewDrift* view, const size_t nColl = 100);
+void AvalancheMC::EnablePlotting(ViewDrift* view);
+void DriftLineRKF::EnablePlotting(ViewDrift* view);
+void Track::EnablePlotting(ViewDrift* view);
+\end{lstlisting}
+it will store the trajectories which are calculated by the respective
+transport class.
+
+To actually draw the trajectories, the functions
+\begin{lstlisting}
+void ViewDrift::Plot2d(const bool axis = true, const bool snapshot = false);
+void ViewDrift::Plot3d(const bool axis = true, const bool ogl = true,
+                       const bool snapshot = false);
+\end{lstlisting}
+need to be called, for a projection on the current viewing plane or a
+three-dimensional plot, respectively.
+With the flag \texttt{snapshot} set to \texttt{true}, the current
+electron/ion positions are drawn (as markers) instead of the trajectories,
+which is useful for animations.
+
+By default, the drift lines are drawn with a fixed colour per particle
+species. Alternatively, they can be shaded -- from light to dark within the
+base colour of the respective species -- by the drift time, by the local
+drift speed, or by the weight of the particle (\textit{e.\,g.} for
+``super-particles'' representing more than one charge carrier), using
+\begin{lstlisting}
+void ColourDriftLinesByTime(const bool logscale = false);
+void ColourDriftLinesBySpeed(const bool logscale = false);
+void ColourDriftLinesByWeight(const bool logscale = false);
+void ColourDriftLinesBySpecies();
+\end{lstlisting}
+The range of the shading scale is determined from the plotted drift lines,
+separately for each species (so that \textit{e.\,g.} electrons and ions,
+with their very different time scales, each use the full range of shades).
+The range can also be set explicitly, for all species,
+(time in ns, speed in cm/ns) using
+\begin{lstlisting}
+void SetColourScaleRange(const double vmin, const double vmax);
+\end{lstlisting}
+The drift lines can be superimposed on a field, cell, geometry, or mesh
+plot; see Chap.~\ref{Chap:Visualization}, which also describes the
+interactive OpenGL viewer opened by \texttt{Plot3d} and how to make
+animations.
+
+In case of \texttt{AvalancheMicroscopic}, the second argument of 
+\texttt{EnablePlotting} (\texttt{nColl}) sets the number of 
+collisions to be skipped between successive points on the plot 
+(by default, every 100th collision is plotted). 
+Note that this setting does not affect the transport of the electron as such, 
+the electron is always tracked rigorously through single collisions.
+
+\section{Visualizing isochrons}
+
+For drift chambers, it is useful to determine the contours of equal drift time to a wire.
+These so-called isochrons can be calculated and drawn 
+using the class \texttt{ViewIsochrons}.
+The component or sensor from which to retrieve the field is set using
+\begin{lstlisting}
+void SetComponent(Component* c);
+\end{lstlisting}
+or
+\begin{lstlisting}
+void SetSensor(Sensor* s);
+\end{lstlisting}
+
+The function
+\begin{lstlisting}
+void DriftElectrons(const bool positive = false);
+\end{lstlisting}
+instructs the class to compute isochrons using electron drift lines.
+If the flag \texttt{positive} is set to \texttt{true}, the electrons 
+are drifted with positive charge,
+which is useful for calculating isochrons of wires that attract electrons.
+
+By calling
+\begin{lstlisting}
+void DriftIons(const bool negative = false);
+\end{lstlisting}
+one requests drift lines of (positive or negative) ions.
+
+The calculation of the drift lines and equal time contours and their visualization is 
+done by the function 
+\begin{lstlisting}
+void PlotIsochrons(const double tstep,
+    const std::vector<std::array<double, 3> >& points, const bool reverse = false,
+    const bool colour = false, const bool markers = false, const bool plotDriftLines = true);
+\end{lstlisting}
+\begin{description}
+  \item[tstep] time interval between isochron lines,
+  \item[points] list of starting points from which to simulate drift lines,
+  \item[reverse] flag to measure the drift time from the end points of the drift lines (\texttt{true}) or from the starting points (\texttt{false}),
+  \item[colour] requests drawing the contour lines using the currently active colour palette,
+  \item[markers] flag to draw markers at the points on the isochrons (\texttt{true}) or draw the isochron as lines (\texttt{false}), 
+  \item[plotDriftLines] requests plotting of the drift lines together with the isochrons. 
+\end{description} 
+The calculation of the drift lines is done using \texttt{DriftLineRKF}.
+
+The appearance of the isochrons is affected by a number of additional parameters.
+By default, the algorithm tries to order the points at equal time such that 
+the isochrons appear as reasonably smooth lines. 
+This sorting step can be switched off or on using
+\begin{lstlisting}
+void EnableSorting(const bool on = true);
+\end{lstlisting} 
+When an isochron appears to be more or less circular, its points 
+are ordered by increasing angle with respect to the centre of gravity. 
+If the isochron, on the other hand, seems to be more or less linear, 
+the points are ordered along the longest principal axis of the distribution.
+Whether the set is circular or linear is decided by computing the RMS 
+in the two principal axes of the point distribution. 
+If the ratio of these two numbers exceeds a threshold
+then the isochron is assumed to be linear, otherwise circular.
+This parameter (which defaults to 3) can be set using
+\begin{lstlisting}
+void SetAspectRatioSwitch(const double ar);
+\end{lstlisting}
+Isochrons that appear to be circular are closed if the largest distance 
+between two points does not exceed a certain fraction of the 
+total length of the isochron. 
+This threshold (initially set to 0.2) can be modified using
+\begin{lstlisting}
+void SetLoopThreshold(const double thr);
+\end{lstlisting}
+
+Points on an isochron are only joined if they are less than a 
+certain fraction away from each other on the screen. 
+Points that can not be connected are shown by a marker. 
+This fraction (initial value: 0.2) can be set using
+\begin{lstlisting}
+void SetConnectionThreshold(const double thr);
+\end{lstlisting}
+By default, points on an isochron are also not joined if their connecting 
+line crosses a drift line.
+This feature can be switched on or off using
+\begin{lstlisting}
+void CheckCrossings(const bool on = true);
+\end{lstlisting}
+
+

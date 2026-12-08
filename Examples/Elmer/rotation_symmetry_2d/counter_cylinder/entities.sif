@@ -1,0 +1,14 @@
+!------ Skeleton for body section -----
+Body 1
+  Name = GasFill
+End
+
+!------ Skeleton for boundary section -----
+Boundary Condition 1
+  Name = Anode
+End
+
+Boundary Condition 2
+  Name = Cathode
+End
+
