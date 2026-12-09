@@ -129,6 +129,45 @@ bool ComponentPoissonComsol3d::Initialise(const std::string& mesh,
   return Solve();
 }
 
+bool ComponentPoissonComsol3d::Initialise(const Options& options, Medium* gas) {
+  if (!std::isfinite(options.conductorPermittivityThreshold) ||
+      options.conductorPermittivityThreshold <= 1. ||
+      !std::isfinite(options.tolerance) || options.tolerance <= 0. ||
+      options.maxIterations == 0) {
+    std::cerr << m_className << "::Initialise: Invalid solver options.\n";
+    return false;
+  }
+  m_conductorPermittivityThreshold = options.conductorPermittivityThreshold;
+  m_tolerance = options.tolerance;
+  m_maxIterations = options.maxIterations;
+  m_useCudaSolver = options.useCuda;
+  if (!Initialise(options.meshFile, options.materialFile,
+                  options.biasFieldFile, options.unit)) {
+    return false;
+  }
+  if (gas) SetGas(gas);
+  return true;
+}
+
+bool ComponentPoissonComsol3d::UpdateSpaceCharge(
+    const std::vector<ChargeDeposit>& charges) {
+  if (!m_ready || !m_solver) return false;
+  ClearCharge();
+  for (const auto& charge : charges) {
+    if (!std::isfinite(charge.x) || !std::isfinite(charge.y) ||
+        !std::isfinite(charge.z) || !std::isfinite(charge.charge) ||
+        !AddCharge(charge.x, charge.y, charge.z, charge.charge)) {
+      ClearCharge();
+      Solve();
+      return false;
+    }
+  }
+  if (Solve()) return true;
+  ClearCharge();
+  Solve();
+  return false;
+}
+
 bool ComponentPoissonComsol3d::BuildPoissonSystem() {
   const auto buildStart = std::chrono::steady_clock::now();
   const size_t nNodes = m_nodes.size();

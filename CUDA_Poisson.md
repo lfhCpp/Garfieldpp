@@ -114,6 +114,28 @@ field.AddCharge(x, y, z, chargeInElementaryCharges);
 if (!field.Solve()) return 2;
 ```
 
+For a compact setup, configure `Options` and call the overload once; each time
+step then replaces the previous cloud and performs one solve through
+`UpdateSpaceCharge`. The cloud coordinates are Garfield centimetres and each
+charge is in elementary-charge units. CPU remains the default; set `useCuda`
+to opt in to CUDA. A runnable one-cloud example is built as
+`comsol_space_charge` and accepts `--cuda` to select that backend. The lower-
+level `AddCharge` / `Solve` methods remain available for incremental use.
+
+```cpp
+Garfield::ComponentPoissonComsol3d::Options options;
+options.meshFile = "mesh.mphtxt";
+options.materialFile = "dielectrics.dat";
+options.biasFieldFile = "potential.txt";
+options.unit = "mm";
+options.useCuda = true;
+Garfield::ComponentPoissonComsol3d field;
+if (!field.Initialise(options, &gas)) return 1;
+std::vector<Garfield::ComponentPoissonComsol3d::ChargeDeposit> cloud = {
+    {x, y, z, chargeInElementaryCharges}};
+if (!field.UpdateSpaceCharge(cloud)) return 2;
+```
+
 The current conductor rule treats volume domains with relative permittivity at
 or above a configurable threshold (default `1e8`) as fixed-potential
 conductors for the perturbation. Remaining mesh boundaries use the natural

@@ -19,6 +19,28 @@ namespace Garfield {
 /// charge-domain stiffness assembly.
 class ComponentPoissonComsol3d : public ComponentComsol {
  public:
+  /// Configuration for one-call import and dynamic Poisson initialization.
+  struct Options {
+    std::string meshFile{"mesh.mphtxt"};
+    std::string materialFile{"dielectrics.dat"};
+    std::string biasFieldFile{"field.txt"};
+    std::string unit{"mm"};
+    double conductorPermittivityThreshold{1.e8};
+    double tolerance{1.e-8};
+    unsigned int maxIterations{80000};
+    // Keep the library CPU default; set true to opt in to CUDA PCG.
+    bool useCuda{false};
+  };
+
+  /// One point in a complete instantaneous charge distribution. Coordinates
+  /// use Garfield units (cm); charge is in elementary-charge units.
+  struct ChargeDeposit {
+    double x{0.};
+    double y{0.};
+    double z{0.};
+    double charge{0.};
+  };
+
   ComponentPoissonComsol3d();
   ~ComponentPoissonComsol3d() override;
 
@@ -28,6 +50,17 @@ class ComponentPoissonComsol3d : public ComponentComsol {
                   const std::string& mplist = "dielectrics.dat",
                   const std::string& field = "field.txt",
                   std::string unit = "");
+
+  /// Import a COMSOL tet2 mesh and initialize its dynamic solver in one call.
+  /// If gas is non-null, associate it with the imported gas material.
+  bool Initialise(const Options& options, Medium* gas = nullptr);
+
+  /// Replace the instantaneous charge cloud and solve its space-charge field.
+  /// The input coordinates are in Garfield cm and charges in elementary-charge
+  /// units. This method is intended to be called once per time step by one
+  /// controlling thread. On a failed deposit or solve, it clears the cloud and
+  /// attempts to restore the imported bias field.
+  bool UpdateSpaceCharge(const std::vector<ChargeDeposit>& charges);
 
   /// Relative-permittivity threshold for conductor domains. Set before
   /// Initialise. A domain with eps >= threshold is constrained to zero
