@@ -91,6 +91,126 @@ The implementation is opt-in and does not change transport models or
 non-Poisson field components. It does not move mesh generation or FEM
 assembly to the GPU.
 
+## Experimental dynamic solve on an imported COMSOL tet2 mesh
+
+This package also adds `Garfield::ComponentPoissonComsol3d`, an experimental
+path for dynamic space-charge corrections on imported COMSOL second-order
+tetrahedra (`tet2`). It keeps the imported node potential as the bias field,
+assembles a curved-Q2 tetrahedral stiffness matrix, deposits point charges in
+the gas, solves for the zero-bias perturbation, and adds that perturbation to
+the imported field. The same double-precision CPU/CUDA sparse solver backends
+are available:
+
+```cpp
+Garfield::ComponentPoissonComsol3d field;
+field.SetUseCudaSolver(true);  // Set before Initialise(); false selects CPU.
+field.SetTolerance(2.e-8);
+field.SetMaxIterations(80000);
+if (!field.Initialise("mesh.mphtxt", "dielectrics.dat", "wfield.txt", "mm")) {
+  return 1;
+}
+field.SetGas(&gas);
+field.AddCharge(x, y, z, chargeInElementaryCharges);
+if (!field.Solve()) return 2;
+```
+
+For a compact setup, configure `Options` and call the overload once; each time
+step then replaces the previous cloud and performs one solve through
+`UpdateSpaceCharge`. The cloud coordinates are Garfield centimetres and each
+charge is in elementary-charge units. CPU remains the default; set `useCuda`
+to opt in to CUDA. A runnable one-cloud example is built as
+`comsol_space_charge` and accepts `--cuda` to select that backend. The lower-
+level `AddCharge` / `Solve` methods remain available for incremental use.
+
+The imported reference bias can be changed without rebuilding the space-charge
+matrix. `biasScale` scales all reference electrode potentials together while
+preserving their ratios. For independently adjustable electrodes, pass each
+electrode's COMSOL weighting-potential file and reference/target voltage in
+`Options::biasElectrodes`; the bias is reconstructed by linear superposition.
+`SetBiasVoltage(label, voltage)` changes one of those target voltages at run
+time. The imported field and weighting-potential files must use the same mesh
+and node ordering. The charge-induced potential remains a separate additive
+correction when the bias changes.
+
+On the supplied F4MUSICSpace mesh, full-size CPU and CUDA checks both accepted
+the independently adjustable Anode1 and NHV weighting maps. Doubling one
+electrode voltage reproduced the expected potential change within
+`1.53e-4 V` (the exported COMSOL maps are rounded); after adding `100000 e`,
+changing bias left the charge-induced correction unchanged within
+`3.6e-12 V`. At the central probe, the CPU/CUDA total fields differed by less
+than `1.3e-8 V/cm` per component. These checks validate the superposition and
+backend agreement for this imported map; they do not validate electrode
+weighting maps for other meshes or configurations.
+
+Periodic options are set before initialization. `mirrorPeriodicX/Y/Z` configure
+mirror extension of the imported field map; the dynamic FEM uses the natural
+zero-normal-flux condition at those symmetry faces. `periodicX/Y/Z` additionally
+identify matching opposite-face mesh nodes in the dynamic Poisson matrix and
+wrap field queries. This requires matching face-node coordinates and a
+continuous imported potential; unmatched COMSOL periodic meshes are rejected
+with a diagnostic. Larger finite or explicitly tiled `tet2` meshes can be
+imported directly, subject to available memory. A periodic query flag does not
+turn a small one-cell mesh into a finite-width detector model.
+
+The supplied F4MUSICSpace mesh passes mirror-periodic x/y initialization. Its
+opposite faces are not translationally conforming (their node counts differ),
+so `periodicX` or `periodicY` correctly rejects this particular mesh. Generate
+matching opposite-face nodes and continuous bias/weighting potentials in
+COMSOL to use translational periodic constraints, or export an explicitly tiled
+finite region.
+
+```cpp
+Garfield::ComponentPoissonComsol3d::Options options;
+options.meshFile = "mesh.mphtxt";
+options.materialFile = "dielectrics.dat";
+options.biasFieldFile = "potential.txt";
+options.unit = "mm";
+options.useCuda = true;
+options.mirrorPeriodicX = true;
+options.mirrorPeriodicY = true;
+options.biasElectrodes = {
+    {"Anode1", "pAnode1.txt", 141., 282.},
+    {"NHV", "pCathode.txt", -944.7, -1889.4}};
+Garfield::ComponentPoissonComsol3d field;
+if (!field.Initialise(options, &gas)) return 1;
+std::vector<Garfield::ComponentPoissonComsol3d::ChargeDeposit> cloud = {
+    {x, y, z, chargeInElementaryCharges}};
+if (!field.UpdateSpaceCharge(cloud)) return 2;
+// Later bias changes preserve the solved space-charge perturbation.
+if (!field.SetBiasVoltage("Anode1", 300.)) return 3;
+```
+
+The current conductor rule treats volume domains with relative permittivity at
+or above a configurable threshold (default `1e8`) as fixed-potential
+conductors for the perturbation. Remaining mesh boundaries use the natural
+zero-normal-flux condition. This matches the audited reflective side planes of
+the supplied 1.5 mm periodic-cell mesh; it is not a general labeled-boundary
+or arbitrary periodic-node constraint system. Only `tet2` meshes are accepted
+by this importer. Confirm material-domain assignments, outer boundary
+conditions, and mesh convergence for each detector before using it for
+quantitative results.
+
+## Imported-mesh validation scope
+
+On the copied 921,341-node, 678,225-element F4MUSICSpace COMSOL mesh, a
+`100000 e` point deposit produced CPU/CUDA probe potential increments of
+`12.5093031713/12.5093031724 V`; the three sampled field-increment components
+agreed to roughly `1e-8 V/cm`. Fixed-node perturbations were exactly zero,
+clearing charge restored the imported bias field, and doubling the point
+charge doubled the response to solver precision. The CUDA PCG solve used
+`n=921341`, `nnz=17291511`, and reached a relative residual of
+`1.94361e-8` at a `2e-8` tolerance. A separate weak-form residual check gave
+relative residual `1.19e-7` for the imported zero-charge potential.
+
+A zero-charge transport baseline on the same mirror-periodic cell sampled 71
+x offsets across the complete 1.5 mm cell, with 32 microscopic electrons per
+offset, starting 1.5 mm above the central 75 um wire. All 2,272 tracks reached
+the anode in this sample. This is a transport baseline, not a mesh-convergence
+or detector-wide wire-transparency measurement. The mesh represents a local
+mirror-periodic cell, not the 63 mm finite-width detector. See the project
+reports for the exact setup and evidence. No high-rate time-dependent ion
+evolution or experimentally validated result is implied by this prototype.
+
 
 ## GitHub package note
 

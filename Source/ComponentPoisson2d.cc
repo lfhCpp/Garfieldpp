@@ -753,6 +753,16 @@ bool ComponentPoisson2d::FindElectrodeNodes() {
   const std::string hdr = m_className + "::FindElectrodeNodes:";
   const size_t nNodes = m_nodes.size();
   std::vector<std::string> owner(nNodes, "");
+  // Index nodes by x so each short wire segment only checks nodes in its
+  // bounding box.  The exact point-to-segment distance test below remains
+  // authoritative; the bounding-box cut is conservative because any point
+  // within tol of a segment must lie within tol of both coordinate ranges.
+  // This avoids the O(number of segments * number of nodes) scan for fine
+  // meshes with many small electrode segments.
+  std::vector<std::pair<double, size_t>> nodesByX;
+  nodesByX.reserve(nNodes);
+  for (size_t i = 0; i < nNodes; ++i) nodesByX.emplace_back(m_nodes[i].x, i);
+  std::sort(nodesByX.begin(), nodesByX.end());
   for (auto& electrode : m_electrodes) {
     for (const auto& segment : electrode.second.segments) {
       const double dx = segment.p1[0] - segment.p0[0];
@@ -762,7 +772,18 @@ bool ComponentPoisson2d::FindElectrodeNodes() {
       // floating-point rounding; keep the tolerance well below the
       // minimum node spacing.
       const double tol = 1.e-4 * std::min(m_hminEff, length) + 1.e-12;
-      for (size_t i = 0; i < nNodes; ++i) {
+      const double xmin = std::min(segment.p0[0], segment.p1[0]) - tol;
+      const double xmax = std::max(segment.p0[0], segment.p1[0]) + tol;
+      const double ymin = std::min(segment.p0[1], segment.p1[1]) - tol;
+      const double ymax = std::max(segment.p0[1], segment.p1[1]) + tol;
+      auto node = std::lower_bound(
+          nodesByX.begin(), nodesByX.end(), xmin,
+          [](const auto& entry, const double value) {
+            return entry.first < value;
+          });
+      for (; node != nodesByX.end() && node->first <= xmax; ++node) {
+        const size_t i = node->second;
+        if (m_nodes[i].y < ymin || m_nodes[i].y > ymax) continue;
         const double d = DistanceToSegment(m_nodes[i].x, m_nodes[i].y,
                                            segment.p0[0], segment.p0[1],
                                            segment.p1[0], segment.p1[1]);
