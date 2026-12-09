@@ -1,9 +1,12 @@
 #ifndef G_COMPONENT_POISSON_COMSOL_3D_H
 #define G_COMPONENT_POISSON_COMSOL_3D_H
 
+#include <array>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "Garfield/ComponentComsol.hh"
@@ -21,6 +24,13 @@ class ComponentPoissonComsol3d : public ComponentComsol {
  public:
   /// Configuration for one-call import and dynamic Poisson initialization.
   struct Options {
+    struct BiasElectrode {
+      std::string label;
+      std::string weightingPotentialFile;
+      double referenceVoltage{0.};
+      double voltage{0.};
+    };
+
     std::string meshFile{"mesh.mphtxt"};
     std::string materialFile{"dielectrics.dat"};
     std::string biasFieldFile{"field.txt"};
@@ -30,6 +40,18 @@ class ComponentPoissonComsol3d : public ComponentComsol {
     unsigned int maxIterations{80000};
     // Keep the library CPU default; set true to opt in to CUDA PCG.
     bool useCuda{false};
+    // Scales all imported bias voltages relative to zero while preserving
+    // their ratios. Optional weighting maps enable independent electrode bias.
+    double biasScale{1.};
+    std::vector<BiasElectrode> biasElectrodes;
+    // Periodic directions identify opposite-face FEM degrees of freedom.
+    bool periodicX{false};
+    bool periodicY{false};
+    bool periodicZ{false};
+    // Mirror periodicity is a zero-normal-flux symmetry boundary.
+    bool mirrorPeriodicX{false};
+    bool mirrorPeriodicY{false};
+    bool mirrorPeriodicZ{false};
   };
 
   /// One point in a complete instantaneous charge distribution. Coordinates
@@ -54,6 +76,11 @@ class ComponentPoissonComsol3d : public ComponentComsol {
   /// Import a COMSOL tet2 mesh and initialize its dynamic solver in one call.
   /// If gas is non-null, associate it with the imported gas material.
   bool Initialise(const Options& options, Medium* gas = nullptr);
+
+  /// Scale every bias voltage by the same factor, preserving voltage ratios.
+  bool SetBiasScale(const double scale);
+  /// Change a named electrode voltage using its imported weighting potential.
+  bool SetBiasVoltage(const std::string& label, const double voltage);
 
   /// Replace the instantaneous charge cloud and solve its space-charge field.
   /// The input coordinates are in Garfield cm and charges in elementary-charge
@@ -89,7 +116,11 @@ class ComponentPoissonComsol3d : public ComponentComsol {
 
  private:
   bool BuildPoissonSystem();
-  bool AssembleMatrix(const std::vector<bool>& fixed,
+  bool BuildPeriodicDofMap();
+  bool RebuildBiasPotential();
+  bool AssembleMatrix(const std::vector<size_t>& nodeToDof,
+                      const std::vector<bool>& fixedDof,
+                      const size_t nDof,
                       std::vector<size_t>& rowStart,
                       std::vector<int>& cols,
                       std::vector<double>& vals);
@@ -99,10 +130,19 @@ class ComponentPoissonComsol3d : public ComponentComsol {
   unsigned int m_maxIterations{80000};
   bool m_useCudaSolver{false};
   bool m_chargeDirty{false};
+  double m_biasScale{1.};
+  std::array<bool, 3> m_periodicAxes{{false, false, false}};
+  std::vector<double> m_referenceBiasPotential;
   std::vector<double> m_biasPotential;
   std::vector<double> m_depositedCharge;
   std::vector<double> m_deltaPotential;
   std::vector<bool> m_fixed;
+  std::vector<bool> m_fixedDof;
+  std::vector<size_t> m_nodeToDof;
+  std::vector<std::pair<size_t, size_t>> m_periodicPairs;
+  size_t m_nDof{0};
+  std::map<std::string, double> m_biasReferenceVoltages;
+  std::map<std::string, double> m_biasVoltages;
   std::unique_ptr<Numerics::LinAlg::SparseSPDSolver> m_solver;
   mutable std::mutex m_chargeMutex;
 };

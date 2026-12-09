@@ -6,6 +6,9 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <numeric>
+#include <tuple>
 #include <utility>
 
 #include "Garfield/FundamentalConstants.hh"
@@ -104,9 +107,17 @@ bool ComponentPoissonComsol3d::Initialise(const std::string& mesh,
                                            std::string unit) {
   m_solver.reset();
   m_biasPotential.clear();
+  m_referenceBiasPotential.clear();
   m_depositedCharge.clear();
   m_deltaPotential.clear();
   m_fixed.clear();
+  m_fixedDof.clear();
+  m_nodeToDof.clear();
+  m_periodicPairs.clear();
+  m_nDof = 0;
+  m_biasReferenceVoltages.clear();
+  m_biasVoltages.clear();
+  m_biasScale = 1.;
   m_chargeDirty = false;
   if (!ComponentComsol::Initialise(mesh, mplist, field, std::move(unit))) {
     return false;
@@ -121,6 +132,7 @@ bool ComponentPoissonComsol3d::Initialise(const std::string& mesh,
               << "::Initialise: Imported COMSOL mesh or potential is empty.\n";
     return false;
   }
+  m_referenceBiasPotential = m_pot;
   m_biasPotential = m_pot;
   if (!BuildPoissonSystem()) return false;
   m_depositedCharge.assign(m_nodes.size(), 0.);
@@ -133,7 +145,10 @@ bool ComponentPoissonComsol3d::Initialise(const Options& options, Medium* gas) {
   if (!std::isfinite(options.conductorPermittivityThreshold) ||
       options.conductorPermittivityThreshold <= 1. ||
       !std::isfinite(options.tolerance) || options.tolerance <= 0. ||
-      options.maxIterations == 0) {
+      options.maxIterations == 0 || !std::isfinite(options.biasScale) ||
+      (options.periodicX && options.mirrorPeriodicX) ||
+      (options.periodicY && options.mirrorPeriodicY) ||
+      (options.periodicZ && options.mirrorPeriodicZ)) {
     std::cerr << m_className << "::Initialise: Invalid solver options.\n";
     return false;
   }
@@ -141,11 +156,93 @@ bool ComponentPoissonComsol3d::Initialise(const Options& options, Medium* gas) {
   m_tolerance = options.tolerance;
   m_maxIterations = options.maxIterations;
   m_useCudaSolver = options.useCuda;
+  m_periodicAxes = {{options.periodicX, options.periodicY, options.periodicZ}};
   if (!Initialise(options.meshFile, options.materialFile,
                   options.biasFieldFile, options.unit)) {
     return false;
   }
+  if (options.periodicX) EnablePeriodicityX();
+  if (options.periodicY) EnablePeriodicityY();
+  if (options.periodicZ) EnablePeriodicityZ();
+  if (options.mirrorPeriodicX) EnableMirrorPeriodicityX();
+  if (options.mirrorPeriodicY) EnableMirrorPeriodicityY();
+  if (options.mirrorPeriodicZ) EnableMirrorPeriodicityZ();
   if (gas) SetGas(gas);
+  for (const auto& electrode : options.biasElectrodes) {
+    if (electrode.label.empty() || electrode.weightingPotentialFile.empty() ||
+        !std::isfinite(electrode.referenceVoltage) ||
+        !std::isfinite(electrode.voltage) ||
+        m_biasReferenceVoltages.count(electrode.label) != 0 ||
+        !SetWeightingPotential(electrode.weightingPotentialFile,
+                               electrode.label)) {
+      std::cerr << m_className
+                << "::Initialise: Invalid bias weighting-potential entry.\n";
+      return false;
+    }
+    const auto& weights = m_wpot.at(electrode.label);
+    for (const auto& pair : m_periodicPairs) {
+      if (std::abs(weights[pair.first] - weights[pair.second]) > 1.e-6) {
+        std::cerr << m_className << "::Initialise: Weighting potential "
+                  << electrode.label
+                  << " is discontinuous across a periodic face.\n";
+        return false;
+      }
+    }
+    m_biasReferenceVoltages[electrode.label] = electrode.referenceVoltage;
+    m_biasVoltages[electrode.label] = electrode.voltage;
+  }
+  if (!RebuildBiasPotential()) return false;
+  m_biasScale = 1.;
+  if (!SetBiasScale(options.biasScale)) return false;
+  return true;
+}
+
+bool ComponentPoissonComsol3d::SetBiasScale(const double scale) {
+  if (!std::isfinite(scale)) return false;
+  std::lock_guard<std::mutex> lock(m_chargeMutex);
+  if (m_biasPotential.empty()) return false;
+  m_biasScale = scale;
+  m_pot.resize(m_nodes.size());
+  for (size_t i = 0; i < m_nodes.size(); ++i) {
+    m_pot[i] = m_biasScale * m_biasPotential[i] + m_deltaPotential[i];
+  }
+  SetRange();
+  return true;
+}
+
+bool ComponentPoissonComsol3d::SetBiasVoltage(const std::string& label,
+                                               const double voltage) {
+  if (!std::isfinite(voltage) || m_biasVoltages.count(label) == 0) {
+    std::cerr << m_className << "::SetBiasVoltage: Unknown electrode or "
+              << "non-finite voltage. Load its weighting potential at "
+              << "initialisation first.\n";
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(m_chargeMutex);
+  m_biasVoltages[label] = voltage;
+  if (!RebuildBiasPotential()) return false;
+  m_pot.resize(m_nodes.size());
+  for (size_t i = 0; i < m_nodes.size(); ++i) {
+    m_pot[i] = m_biasScale * m_biasPotential[i] + m_deltaPotential[i];
+  }
+  SetRange();
+  return true;
+}
+
+bool ComponentPoissonComsol3d::RebuildBiasPotential() {
+  if (m_referenceBiasPotential.size() != m_nodes.size()) return false;
+  m_biasPotential = m_referenceBiasPotential;
+  for (const auto& entry : m_biasVoltages) {
+    const auto it = m_wpot.find(entry.first);
+    if (it == m_wpot.end() || it->second.size() != m_nodes.size() ||
+        m_biasReferenceVoltages.count(entry.first) == 0) {
+      return false;
+    }
+    const double delta = entry.second - m_biasReferenceVoltages.at(entry.first);
+    for (size_t i = 0; i < m_nodes.size(); ++i) {
+      m_biasPotential[i] += delta * it->second[i];
+    }
+  }
   return true;
 }
 
@@ -205,12 +302,23 @@ bool ComponentPoissonComsol3d::BuildPoissonSystem() {
               << "::BuildPoissonSystem: No non-conductor tetrahedra to solve.\n";
     return false;
   }
-  size_t nFixed = 0;
   for (size_t i = 0; i < nNodes; ++i) {
     if (!active[i]) m_fixed[i] = true;
-    if (m_fixed[i]) ++nFixed;
   }
-  if (nFixed == 0 || nFixed == nNodes) {
+  if (!BuildPeriodicDofMap()) return false;
+  m_fixedDof.assign(m_nDof, false);
+  std::vector<bool> activeDof(m_nDof, false);
+  for (size_t i = 0; i < nNodes; ++i) {
+    const size_t dof = m_nodeToDof[i];
+    if (m_fixed[i]) m_fixedDof[dof] = true;
+    if (active[i]) activeDof[dof] = true;
+  }
+  size_t nFixed = 0;
+  for (size_t i = 0; i < m_nDof; ++i) {
+    if (!activeDof[i]) m_fixedDof[i] = true;
+    if (m_fixedDof[i]) ++nFixed;
+  }
+  if (nFixed == 0 || nFixed == m_nDof) {
     std::cerr << m_className
               << "::BuildPoissonSystem: Invalid fixed/free node partition.\n";
     return false;
@@ -220,7 +328,10 @@ bool ComponentPoissonComsol3d::BuildPoissonSystem() {
   std::vector<int> cols;
   std::vector<double> vals;
   const auto assemblyStart = std::chrono::steady_clock::now();
-  if (!AssembleMatrix(m_fixed, rowStart, cols, vals)) return false;
+  if (!AssembleMatrix(m_nodeToDof, m_fixedDof, m_nDof,
+                      rowStart, cols, vals)) {
+    return false;
+  }
   const auto assemblyEnd = std::chrono::steady_clock::now();
 
   m_solver = std::make_unique<Numerics::LinAlg::SparseSPDSolver>();
@@ -230,10 +341,10 @@ bool ComponentPoissonComsol3d::BuildPoissonSystem() {
   m_solver->SetMaxIterations(m_maxIterations);
   std::cout << m_className << "::BuildPoissonSystem: preparing "
             << (m_useCudaSolver ? "CUDA" : "CPU") << " sparse solver for "
-            << nNodes << " nodes (" << nSolveElements
+            << m_nDof << " degrees of freedom (" << nSolveElements
             << " non-conductor tetrahedra; " << nFixed
             << " fixed nodes)...\n";
-  if (!m_solver->Compute(nNodes, rowStart, cols, vals)) {
+  if (!m_solver->Compute(m_nDof, rowStart, cols, vals)) {
     m_solver.reset();
     return false;
   }
@@ -248,11 +359,129 @@ bool ComponentPoissonComsol3d::BuildPoissonSystem() {
   return true;
 }
 
-bool ComponentPoissonComsol3d::AssembleMatrix(
-    const std::vector<bool>& fixed, std::vector<size_t>& rowStart,
-    std::vector<int>& cols, std::vector<double>& vals) {
+bool ComponentPoissonComsol3d::BuildPeriodicDofMap() {
   const size_t nNodes = m_nodes.size();
-  std::vector<std::vector<std::pair<int, double>>> rows(nNodes);
+  if (nNodes == 0) return false;
+  std::vector<size_t> parent(nNodes);
+  std::iota(parent.begin(), parent.end(), 0);
+  const auto root = [&parent](size_t node) {
+    size_t r = node;
+    while (parent[r] != r) r = parent[r];
+    while (parent[node] != node) {
+      const size_t next = parent[node];
+      parent[node] = r;
+      node = next;
+    }
+    return r;
+  };
+  const auto coord = [](const Node& node, size_t axis) {
+    return axis == 0 ? node.x : (axis == 1 ? node.y : node.z);
+  };
+  m_periodicPairs.clear();
+  for (size_t axis = 0; axis < 3; ++axis) {
+    if (!m_periodicAxes[axis]) continue;
+    double lo = std::numeric_limits<double>::max();
+    double hi = std::numeric_limits<double>::lowest();
+    for (const auto& node : m_nodes) {
+      lo = std::min(lo, coord(node, axis));
+      hi = std::max(hi, coord(node, axis));
+    }
+    const double tol = std::max(1.e-10, 1.e-8 * (hi - lo));
+    using Key = std::pair<long long, long long>;
+    std::map<Key, std::vector<size_t>> lower;
+    const auto key = [this, axis, tol, &coord](const Node& node) {
+      std::array<long long, 2> q{};
+      size_t k = 0;
+      for (size_t j = 0; j < 3; ++j) {
+        if (j == axis) continue;
+        q[k++] = std::llround(coord(node, j) / tol);
+      }
+      return Key{q[0], q[1]};
+    };
+    std::vector<size_t> upper;
+    for (size_t i = 0; i < nNodes; ++i) {
+      const double c = coord(m_nodes[i], axis);
+      if (std::abs(c - lo) <= tol) lower[key(m_nodes[i])].push_back(i);
+      if (std::abs(c - hi) <= tol) upper.push_back(i);
+    }
+    if (lower.empty() || upper.empty() || lower.size() == 0 ||
+        upper.size() != std::accumulate(
+                            lower.begin(), lower.end(), size_t{0},
+                            [](size_t n, const auto& item) {
+                              return n + item.second.size();
+                            })) {
+      std::cerr << m_className << "::BuildPeriodicDofMap: Opposite faces in "
+                << "axis " << axis << " have different node counts.\n";
+      return false;
+    }
+    for (const size_t i : upper) {
+      const Key k = key(m_nodes[i]);
+      auto best = lower.end();
+      size_t bestIndex = 0;
+      double bestDistance = std::numeric_limits<double>::max();
+      for (long long du = -1; du <= 1; ++du) {
+        for (long long dv = -1; dv <= 1; ++dv) {
+          auto it = lower.find({k.first + du, k.second + dv});
+          if (it == lower.end()) continue;
+          for (size_t j = 0; j < it->second.size(); ++j) {
+            const auto& a = m_nodes[it->second[j]];
+            const auto& b = m_nodes[i];
+            double d2 = 0.;
+            for (size_t q = 0; q < 3; ++q) {
+              if (q == axis) continue;
+              const double d = coord(a, q) - coord(b, q);
+              d2 += d * d;
+            }
+            if (d2 < bestDistance) {
+              bestDistance = d2;
+              best = it;
+              bestIndex = j;
+            }
+          }
+        }
+      }
+      if (best == lower.end() || bestDistance > 2. * tol * tol) {
+        std::cerr << m_className << "::BuildPeriodicDofMap: Could not pair "
+                  << "opposite-face node " << i << ".\n";
+        return false;
+      }
+      const size_t j = best->second[bestIndex];
+      best->second.erase(best->second.begin() + bestIndex);
+      m_periodicPairs.emplace_back(j, i);
+      const size_t ri = root(i), rj = root(j);
+      if (ri != rj) parent[ri] = rj;
+    }
+  }
+  double maxVoltage = 1.;
+  for (const double v : m_pot) maxVoltage = std::max(maxVoltage, std::abs(v));
+  const double voltageTolerance = 1.e-7 * maxVoltage;
+  for (const auto& pair : m_periodicPairs) {
+    if (std::abs(m_pot[pair.first] - m_pot[pair.second]) >
+        voltageTolerance) {
+      std::cerr << m_className
+                << "::BuildPeriodicDofMap: Imported bias potential is not "
+                << "continuous across a periodic face (maximum allowed "
+                << voltageTolerance << " V).\n";
+      return false;
+    }
+  }
+  std::vector<size_t> rootToDof(nNodes, nNodes);
+  m_nodeToDof.resize(nNodes);
+  m_nDof = 0;
+  for (size_t i = 0; i < nNodes; ++i) {
+    const size_t r = root(i);
+    if (rootToDof[r] == nNodes) rootToDof[r] = m_nDof++;
+    m_nodeToDof[i] = rootToDof[r];
+  }
+  return true;
+}
+
+bool ComponentPoissonComsol3d::AssembleMatrix(
+    const std::vector<size_t>& nodeToDof,
+    const std::vector<bool>& fixedDof, const size_t nDof,
+    std::vector<size_t>& rowStart,
+    std::vector<int>& cols, std::vector<double>& vals) {
+  std::vector<std::vector<std::pair<int, double>>> rows(nDof);
   // Three-point Gauss-Legendre quadrature in each Duffy coordinate.
   // The Duffy map covers the reference tetrahedron and includes its Jacobian.
   constexpr double qfactor = 1.;
@@ -316,22 +545,27 @@ bool ComponentPoissonComsol3d::AssembleMatrix(
       }
     }
     for (size_t a = 0; a < 10; ++a) {
-      const int i = element.emap[a];
-      if (fixed[i]) continue;
+      const size_t i = nodeToDof[element.emap[a]];
+      if (fixedDof[i]) continue;
       for (size_t b = a; b < 10; ++b) {
-        const int j = element.emap[b];
-        if (fixed[j]) continue;
-        rows[i].emplace_back(j, ke[a][b]);
-        if (i != j) rows[j].emplace_back(i, ke[a][b]);
+        const size_t j = nodeToDof[element.emap[b]];
+        if (fixedDof[j]) continue;
+        if (i == j) {
+          rows[i].emplace_back(static_cast<int>(j),
+                               (a == b ? 1. : 2.) * ke[a][b]);
+        } else {
+          rows[i].emplace_back(static_cast<int>(j), ke[a][b]);
+          rows[j].emplace_back(static_cast<int>(i), ke[a][b]);
+        }
       }
     }
   }
 
-  rowStart.assign(nNodes + 1, 0);
+  rowStart.assign(nDof + 1, 0);
   cols.clear();
   vals.clear();
-  for (size_t i = 0; i < nNodes; ++i) {
-    if (fixed[i]) {
+  for (size_t i = 0; i < nDof; ++i) {
+    if (fixedDof[i]) {
       cols.push_back(static_cast<int>(i));
       vals.push_back(1.);
       rowStart[i + 1] = cols.size();
@@ -392,19 +626,23 @@ bool ComponentPoissonComsol3d::Solve() {
   }
   std::lock_guard<std::mutex> lock(m_chargeMutex);
   if (!m_chargeDirty) return true;
-  std::vector<double> rhs(m_nodes.size(), 0.);
-  for (size_t i = 0; i < rhs.size(); ++i) {
-    if (!m_fixed[i]) rhs[i] = ElementaryCharge * m_depositedCharge[i];
+  std::vector<double> rhs(m_nDof, 0.);
+  for (size_t i = 0; i < m_nodes.size(); ++i) {
+    const size_t dof = m_nodeToDof[i];
+    if (!m_fixedDof[dof]) {
+      rhs[dof] += ElementaryCharge * m_depositedCharge[i];
+    }
   }
   std::vector<double> delta;
   const auto solveStart = std::chrono::steady_clock::now();
   if (!m_solver->Solve(rhs, delta)) return false;
   const auto solveEnd = std::chrono::steady_clock::now();
-  if (delta.size() != m_nodes.size()) return false;
-  m_deltaPotential = std::move(delta);
+  if (delta.size() != m_nDof) return false;
+  m_deltaPotential.resize(m_nodes.size());
   m_pot.resize(m_nodes.size());
   for (size_t i = 0; i < m_nodes.size(); ++i) {
-    m_pot[i] = m_biasPotential[i] + m_deltaPotential[i];
+    m_deltaPotential[i] = delta[m_nodeToDof[i]];
+    m_pot[i] = m_biasScale * m_biasPotential[i] + m_deltaPotential[i];
   }
   if (!m_pot.empty()) {
     const auto mm = std::minmax_element(m_pot.begin(), m_pot.end());
@@ -474,7 +712,7 @@ bool ComponentPoissonComsol3d::GetBiasWeakResidual(
       if (index < 0 || static_cast<size_t>(index) >= nNodes) return false;
       const size_t i = static_cast<size_t>(index);
       xyz[a] = {{m_nodes[i].x, m_nodes[i].y, m_nodes[i].z}};
-      potential[a] = m_biasPotential[i];
+      potential[a] = m_biasScale * m_biasPotential[i];
       fixed[a] = m_fixed[i];
     }
     for (size_t iu = 0; iu < 3; ++iu) {
