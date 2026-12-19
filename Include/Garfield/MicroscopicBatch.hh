@@ -14,6 +14,7 @@
 
 namespace Garfield {
 class MediumMagboltz;
+inline constexpr int TableRadius = 4;
 /// Frozen single-gas Magboltz tables. No B field, signals or secondary
 /// transport. Time in ns, distances in cm, energy in eV. One independent stream
 /// per seed.
@@ -153,12 +154,40 @@ class MicroscopicBatch {
         const double a1 = -v.dot(E), a2 = c2 * E.dot(E);
         double dt = 0., e = 0.;
         int b = 0;
+#ifdef __CUDA_ARCH__
+        // The energy is quadratic during a free flight. Over the next h,
+        // |delta energy| <= |slope| h + a2 h^2. The majorant covers every
+        // reachable bin, including paths that turn around inside the window.
+        double until = 0., bound = limit;
+        int center = 0;
+#endif
         for (int trial = 0;; ++trial) {
           if (trial == 1000000) {
             p.status = StatusCalculationAbandoned;
             return;
           }
+#ifdef __CUDA_ARCH__
+          if (dt >= until) {
+            const double current = fmax(Small, p.energy + (a1 + a2 * dt) * dt);
+            if (!(current <= maximum)) { p.status = StatusCalculationAbandoned; return; }
+            center = bin(current);
+            bound = rates[bins + center];
+            const double margin = (TableRadius - 0.01) / invStep;
+            const double slope = fabs(a1 + 2. * a2 * dt);
+            const double denom = slope + sqrt(slope * slope + 4. * a2 * margin);
+            until = denom > 0. ? dt + 2. * margin / denom : INFINITY;
+          }
+          const double candidate = dt - log(p.uniform()) / bound;
+          // No proposal in this window. Restart the exponential clock at
+          // the boundary. The flight itself is neither ended nor subdivided.
+          if (candidate >= until && (!event || until < end - p.t)) {
+            dt = until;
+            continue;
+          }
+          dt = candidate;
+#else
           dt -= log(p.uniform()) / limit;
+#endif
           if (event && dt >= end - p.t) {
             dt = end - p.t;
             e = fmax(Small, p.energy + (a1 + a2 * dt) * dt);
@@ -170,7 +199,15 @@ class MicroscopicBatch {
             return;
           }
           b = bin(e);
+#ifdef __CUDA_ARCH__
+          if (abs(b - center) > TableRadius || rates[b] > bound) {
+            p.status = StatusCalculationAbandoned;
+            return;
+          }
+          if (p.uniform() * bound <= rates[b]) break;
+#else
           if (p.uniform() * limit <= rates[b]) break;
+#endif
         }
         const Vec dx = v * dt - E * (c2 * dt * dt);
         const Vec dest = p.pos + dx;

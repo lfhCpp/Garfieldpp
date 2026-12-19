@@ -71,7 +71,16 @@ class CudaMicroscopicBatch {
   MicroscopicBatch::Table View() const { return tab; }
   explicit CudaMicroscopicBatch(const MicroscopicBatch& gas) : tab(gas.View()) {
     const size_t n = size_t(tab.terms) * tab.bins;
-    tab.rates = rates.Copy(tab.rates, tab.bins);
+    // Append local majorants without changing the host Table ABI.
+    std::vector<double> bounded(2 * tab.bins);
+    for (int i = 0; i < tab.bins; ++i) {
+      bounded[i] = tab.rates[i];
+      double top = 0.;
+      for (int j = i - TableRadius; j <= i + TableRadius; ++j)
+        if (j >= 0 && j < tab.bins) top = fmax(top, tab.rates[j]);
+      bounded[tab.bins + i] = top > 0. ? top : tab.limit;
+    }
+    tab.rates = rates.Copy(bounded);
     tab.levels = levels.Copy(tab.levels, tab.terms);
     tab.cdf = cdf.Copy(tab.cdf, n);
     tab.cut = cut.Copy(tab.cut, n);

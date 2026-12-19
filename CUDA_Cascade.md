@@ -29,3 +29,23 @@ The optional fourth argument CascadeOptions sets the absolute end time in ns (10
 Seed positions and times are in cm and ns, energies in eV. Give each primary a unique random stream. Initial directions are isotropic and can be overridden with a unit vector in track.p.dir. Output starts with the input particles in order. Secondary order depends on scheduling. The parent index refers to this same output array. Start data is in start, time and energy. Final data is in p. A photon ends at absorption, escape or timeout. A line absorption can initiate another cascade. The absorption level indexes the frozen state array for a line and a continuum term otherwise. Delayed transitions beyond the window are counted in pending. Impact, photoelectric, Penning and associative products mark ion creation sites via their start positions. No ions are propagated.
 
 Physics follows the Ar deexcitation states available in MediumMagboltz and its continuum optical tables. Excitations without mapped states do not decay. The implementation samples truncated Voigt emission and interpolates tabulated ROOT Voigt absorption rates on 8192 logarithmically spaced intervals per line. It follows secondary electrons including Auger and fluorescence electrons. The electron table must be linear up to at most 400 eV with Opal or uniform splitting. Configure the photon and electron energy ranges before calling Run. Unsupported tables, transport failures and capacity overruns throw exceptions. The model assumes a static field, one homogeneous medium, no magnetic field, no electrode reflections, no signal formation and no space-charge feedback. Execution order across tracks is independent of physical time under these assumptions.
+
+## CUDA collision sampling and reproducibility
+
+The CUDA batch and cascade paths use a local upper bound for the collision rate.
+During a free flight in the sampled field, energy follows a quadratic in time.
+The sampler chooses a time window in which the energy can move by at most
+3.99 bin widths. It bounds the rate with the maximum over the current bin
+and up to four neighbouring bins on each side. If the next proposal falls
+outside the window, sampling restarts at the window boundary. This boundary
+does not cause a physical collision or a field update.
+
+The generator, seed format and precision are unchanged. The number of random
+draws per accepted collision can change, so an identical seed may give a
+different trajectory from the CPU or an earlier CUDA build. Compare ensembles
+using collection fractions and arrival-time distributions. Keep the same
+sampler version and configuration when replaying individual tracks.
+
+Recompile CUDA consumers with both MicroscopicBatch.hh and MicroscopicBatch.cuh
+from this revision. CudaMicroscopicBatch uploads the rate bounds alongside the
+original rates. Use its View() for device code so both tables are present.
