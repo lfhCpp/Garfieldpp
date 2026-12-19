@@ -574,10 +574,9 @@ void AvalancheMicroscopic::AddElectron(const double x, const double y,
 }
 
 void AvalancheMicroscopic::ClearParticles() {
-  // The same lists and counters that TransportElectrons resets when
-  // it starts. m_electrons_gpu and its counters are deliberately left
-  // alone: they are not reset there either and back their own set of
-  // accessors.
+  m_nPenningGPU = 0;
+  m_nElectronsGPU = m_nIonsGPU = 0;
+  m_electrons_gpu.clear();
   m_electrons.clear();
   m_holes.clear();
   m_photons.clear();
@@ -638,6 +637,9 @@ bool AvalancheMicroscopic::TransportElectrons(std::vector<Seed>& stack,
                                               const bool aval) {
   // Make sure that the sensor is defined.
   if (!m_sensor) throw Exception("Sensor is not defined");
+  m_nPenningGPU = 0;
+  m_nElectronsGPU = m_nIonsGPU = 0;
+  m_electrons_gpu.clear();
   // Clear the list of electrons, holes and photons.
   m_electrons.clear();
   m_holes.clear();
@@ -918,6 +920,11 @@ bool AvalancheMicroscopic::TransportElectrons(std::vector<Seed>& stack,
 
     // Copy endpoints over
     m_gpuInterface->TransferStackFromGPUToCPU(m_electrons_gpu, true);
+    const auto& counts = *m_gpuInterface->counters;
+    m_nPenningGPU = counts.penning;
+    m_nIonsGPU = counts.ions;
+    m_nElectronsGPU = static_cast<int>(m_gpuInterface->m_nElectrons) -
+                      counts.attachments;
     m_sensor->TransferGPUElectrodeSignals(m_gpuInterface->m_sensor);
 #endif
   }

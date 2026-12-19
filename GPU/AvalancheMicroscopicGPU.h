@@ -52,6 +52,10 @@ class AvalancheMicroscopicGPU {
   // the active particles and then add any new ones This array should only be a
   // maximum of the number of threads stackOld has to be big enough for *all*
   // particles as they *won't be removed*
+  struct Counters {
+    int failed, penning, ions, attachments;
+  };
+  Counters* counters{nullptr};
   int* activeIndexArray{nullptr};
   int* newIndexArray{nullptr};
   int numActiveParticles{0};

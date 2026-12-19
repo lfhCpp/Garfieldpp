@@ -21,6 +21,8 @@
 #include "RandomEngineGPU.h"
 #include "RandomGPU.h"
 #include "SensorGPU.h"
+#include "Garfield/PenningTransfer.hh"
+#include <stdexcept>
 
 using highres_clock_t = std::chrono::high_resolution_clock;
 using second_t = std::chrono::duration<double, std::ratio<1>>;
@@ -31,8 +33,9 @@ namespace Garfield {
 // Global/Device functions that can't be included in the class due to the
 // definition being compiled with AvalancheMicroscopic
 __global__ void setStatusArray(int *all_status_array, int num_active_particles,
-                               int num_total_particles) {
+                               int num_total_particles, int count) {
   int thread_idx = (threadIdx.x + blockIdx.x * blockDim.x);
+  if (thread_idx >= count) return;
   all_status_array[num_active_particles + thread_idx] =
       thread_idx + num_total_particles;
 }
@@ -68,6 +71,7 @@ AvalancheMicroscopicGPU::AvalancheMicroscopicGPU() {
 }
 
 AvalancheMicroscopicGPU::~AvalancheMicroscopicGPU() {
+  if (counters) cudaFree(counters);
   cudaFree(newIndexArray);
   cudaFree(activeIndexArray);
   FreeCPUParticleStack(stackTransfer);
@@ -166,7 +170,7 @@ void AvalancheMicroscopicGPU::FreeCPUParticleStack(ParticleStack &stack) {
 void AvalancheMicroscopicGPU::transferParticleStack(
     ParticleStack dest, std::size_t offset, ParticleStack source,
     std::size_t num, TransferType type, bool init_dest) {
-  cudaMemcpyKind cuda_type;
+  cudaMemcpyKind cuda_type = cudaMemcpyDefault;
   switch (type) {
     case TransferType::HostToDevice:
       cuda_type = cudaMemcpyHostToDevice;
@@ -232,6 +236,10 @@ void AvalancheMicroscopicGPU::TransferStackFromCPUToGPU(
   // assumes that stackOld contains only active particles and the current state
   // of the GPU memory can be overwritten
   std::cout << "Transferring stack data to GPU..." << std::endl;
+  if (stackOld.size() > MAXSTACKSIZE || stackOld.size() > MAXPARTICLES)
+    throw std::length_error("CUDA initial particle stack overflow");
+  if (!counters) checkCudaErrors(cudaMallocManaged(&counters, sizeof(Counters)));
+  *counters = {};
   stackOldGPU.stack_size = stackOld.size();
 
   // transfer the current particle list to the device
@@ -345,15 +353,18 @@ size_t AvalancheMicroscopicGPU::processParticleStack(std::size_t &num_active,
   int num_new_particles =
       numActiveParticles * MAXCREATEDPARTICLES - num_not_new_particles;
 
+  if (num_active_particles + num_new_particles > MAXSTACKSIZE ||
+      stackOldGPU.stack_size + num_new_particles > MAXPARTICLES)
+    throw std::length_error("CUDA secondary particle stack overflow");
   // transfer the new particle info
   transferParticleStack(stackOldGPU, stackOldGPU.stack_size, stackNewGPU,
-                        num_new_particles * sizeof(double),
+                        num_new_particles,
                         TransferType::DeviceToDevice, true);
 
   // set the indices of the new particles in the index array
   setStatusArray<<<1 + num_new_particles / 512, 512>>>(
-      activeIndexArray, num_active_particles, stackOldGPU.stack_size);
-  cudaDeviceSynchronize();
+      activeIndexArray, num_active_particles, stackOldGPU.stack_size, num_new_particles);
+  checkCudaErrors(cudaDeviceSynchronize());
 
   numActiveParticles = num_active_particles + num_new_particles;
   m_nElectrons += num_new_particles;
@@ -499,10 +510,11 @@ __global__ void TransportElectron(
     int *all_status_array, int *new_status_array, SensorGPU *m_sensor,
     cuda_t m_deltaCut, int /*id*/, cuda_t c1, cuda_t c2, cuda_t /*fLim*/,
     cuda_t /*fInv*/, std::size_t max_thread_idx, bool doSignal,
-    bool integrateWeightingField, int debug_electron = -1) {
+    bool integrateWeightingField, bool avalanche, bool timed,
+    double tMin, double tMax, AvalancheMicroscopicGPU::Counters* counts, int debug_electron = -1) {
   // GPU_REMOVE: std::vector<std::pair<double, double> > stackPhotons;
   // GPU_REMOVE: std::vector<std::pair<int, double> > secondaries;
-  int num_secondaries;
+  int num_secondaries = 0;
   Particle secondaries_type[MAXCREATEDPARTICLES];
   cuda_t secondaries_energy[MAXCREATEDPARTICLES];
 
@@ -566,12 +578,11 @@ __global__ void TransportElectron(
            thread_idx, __LINE__, x, y, z, en, ex, ey, ez);
 #endif
 
-  if (status != 0) {
+  if (status != 0 || !medium) {
     // Electron is not inside a drift medium.
     Update(raw_ptr_stack, particle_idx, x, y, z, t, en, kx, ky, kz, band);
     raw_ptr_stack.status[particle_idx] = StatusLeftDriftMedium;
     all_status_array[thread_idx] = -1;
-    // GPUREMOVE: AddToEndPoints(*it, hole);
     return;
   }
 
@@ -581,7 +592,8 @@ __global__ void TransportElectron(
   // - TODO TN GPU: fLim never changes on the GPU - we don't update... so
   //   we can get this earlier on and not call this function
   double fLim = medium->GetElectronNullCollisionRate(band);
-  if (fLim <= 0.) {
+  if (!(fLim > 0.)) {
+    atomicExch(&counts->failed, 1);
     // std::cerr << hdr << "Got null-collision rate <= 0.\n";
     return;
   }
@@ -605,44 +617,12 @@ __global__ void TransportElectron(
       break;
     }
 
-    /* GPUREMOVE: // Fill the energy distribution histogram.
-    if (hole && m_histHoleEnergy) {
-        m_histHoleEnergy->Fill(en);
-    } else if (!hole && m_histElectronEnergy) {
-        m_histElectronEnergy->Fill(en);
+    if (timed && (t < tMin || t > tMax)) {
+      Update(raw_ptr_stack, particle_idx, x, y, z, t, en, kx, ky, kz, band);
+      raw_ptr_stack.status[particle_idx] = StatusOutsideTimeWindow;
+      all_status_array[thread_idx] = -1;
+      return;
     }
-
-    // Check if the electron is within the specified time window.
-    if (m_hasTimeWindow && (t < m_tMin || t > m_tMax)) {
-        Update(it, x, y, z, t, en, kx, ky, kz, band);
-        (*it).status = StatusOutsideTimeWindow;
-        AddToEndPoints(*it, hole);
-        if (m_debug) PrintStatus(hdr, "left the time window", x, y, z, hole);
-        ok = false;
-        break;
-    }*/
-
-    /* GPUREMOVE
-    if (medium->GetId() != id) {
-        // Medium has changed.
-        if (!medium->IsMicroscopic()) {
-            // Electron/hole has left the microscopic drift medium.
-            Update(raw_ptr_stack, thread_idx, x, y, z, t, en, kx, ky, kz, band);
-            raw_ptr_stack.status[thread_idx] = StatusLeftDriftMedium;
-            //GPUREMOVE: AddToEndPoints(*it, hole);
-            ok = false;
-            break;
-        }
-        id = medium->GetId();
-        // Update the null-collision rate.
-        fLim = medium->GetElectronNullCollisionRate(band);
-        if (fLim <= 0.) {
-            std::cerr << hdr << "Got null-collision rate <= 0.\n";
-            return false;
-        }
-        fInv = 1. / fLim;
-    }*/
-
     // Calculate the initial velocity vector
     const cuda_t vmag = c1 * sqrt(en);
     cuda_t vx = vmag * kx;
@@ -675,20 +655,16 @@ __global__ void TransportElectron(
 
       // Get the real collision rate at the updated energy.
       cuda_t fReal = medium->GetElectronCollisionRate(en1, band);
-      /*GPUREMOVE
-      if (fReal <= 0.) {
-          printf("Got collision rate <= 0 at %f.\n", en1);
-          return;
+      if (!(fReal > 0.) || !(en1 <= medium->m_eMax)) {
+        atomicExch(&counts->failed, 1);
+        return;
       }
       if (fReal > fLim) {
-          // Real collision rate is higher than null-collision rate.
-          dt += log(r) * fInv;
-          // Increase the null collision rate and try again.
-          printf("GPU: Increasing null-collision rate by 5%.\n");
-          fLim *= 1.05;
-          fInv = 1. / fLim;
-          continue;
-      }*/
+        dt += log(r) * fInv;
+        fLim *= 1.05;
+        fInv = 1. / fLim;
+        continue;
+      }
       // Check for real or null collision.
       if (RndmUniformGPU() <= fReal * fInv) break;
       /* GPUREMOVE if (m_useNullCollisionSteps) {
@@ -812,9 +788,12 @@ __global__ void TransportElectron(
     int cstype = 0;
     int level = 0;
     int ndxc = 0;
-    medium->ElectronCollision(en1, cstype, level, en, kx1, ky1, kz1,
+    if (!medium->ElectronCollision(en1, cstype, level, en, kx1, ky1, kz1,
                               secondaries_type, secondaries_energy,
-                              num_secondaries, ndxc, band);
+                              num_secondaries, ndxc, band)) {
+      atomicExch(&counts->failed, 1);
+      return;
+    }
     /* GPUREMOVE:
     // If activated, histogram the distance with respect to the
     // last collision.
@@ -878,7 +857,8 @@ __global__ void TransportElectron(
             }
             secondaries.clear();*/
 
-        for (int k = 0; k < num_secondaries; k++) {
+        atomicAdd(&counts->ions, 1);
+        for (int k = 0; avalanche && k < num_secondaries; k++) {
           if (secondaries_type[k] == Particle::Electron) {
             const cuda_t esec = fmax(secondaries_energy[k], SmallGPU);
 
@@ -909,6 +889,7 @@ __global__ void TransportElectron(
             }*/
         Update(raw_ptr_stack, particle_idx, x1, y1, z1, t1, en, kx1, ky1, kz1,
                band);
+        atomicAdd(&counts->attachments, 1);
         raw_ptr_stack.status[particle_idx] = StatusAttached;
         all_status_array[thread_idx] = -1;
         ok = false;
@@ -920,71 +901,30 @@ __global__ void TransportElectron(
         }*/
         break;
       // Excitation
-      case ElectronCollisionTypeExcitation:
-        if (ndxc <= 0) break;
-        /*GPUREMOVE
-            if (m_viewer && m_plotExcitations) {
-                m_viewer->AddExcitationMarker(x, y, z);
-            }
-            if (m_userHandleInelastic) {
-                m_userHandleInelastic(x, y, z, t, cstype, level, medium);
-            }
-            if (ndxc <= 0) break;
-            // Get the electrons/photons produced in the deexcitation cascade.
-            stackPhotons.clear();
-            for (int j = ndxc; j--;) {
-                double tdx = 0., sdx = 0., edx = 0.;
-                int typedx = 0;
-                if (!medium->GetDeexcitationProduct(j, tdx, sdx, typedx, edx)) {
-                std::cerr << hdr << "Cannot retrieve deexcitation product " << j
-                            << "/" << ndxc << ".\n";
-                break;
-                }
-                if (typedx == DxcProdTypeElectron) {
-                // Penning ionisation
-                double xp = x, yp = y, zp = z;
-                if (sdx > Small) {
-                    // Randomise the point of creation.
-                    double dxp = 0., dyp = 0., dzp = 0.;
-                    RndmDirection(dxp, dyp, dzp);
-                    xp += sdx * dxp;
-                    yp += sdx * dyp;
-                    zp += sdx * dzp;
-                }
-                // Get the electric field and medium at this location.
-                Medium* med = nullptr;
-                double fx = 0., fy = 0., fz = 0.;
-                m_sensor->ElectricField(xp, yp, zp, fx, fy, fz, med, status);
-                // Check if this location is inside a drift medium/area.
-                if (status != 0 || !m_sensor->IsInArea(xp, yp, zp)) continue;
-                // Make sure we haven't jumped across a wire.
-                if (m_sensor->IsWireCrossed(x, y, z, xp, yp, zp, xc, yc, zc,
-                                            false, rc)) {
-                    continue;
-                }
-                if (m_userHandleIonisation) {
-                    m_userHandleIonisation(xp, yp, zp, t, cstype, level,
-           medium);
-                }
-                // Add the Penning electron to the list.
-                const double tp = t + tdx;
-                const double ep = std::max(edx, Small);
-                AddToStack(xp, yp, zp, tp, ep, Particle::Electron, stackNew);
-                AddToStack(xp, yp, zp, tp, 0, Particle::Ion, stackNew);
-                } else if (typedx == DxcProdTypePhoton && m_usePhotons &&
-                            edx > m_gammaCut) {
-                // Radiative de-excitation
-                stackPhotons.emplace_back(std::make_pair(t + tdx, edx));
-                }
-            }
-
-            // Transport the photons (if any)
-            if (aval) {
-                for (const auto& ph : stackPhotons) {
-                TransportPhoton(x, y, z, ph.first, ph.second, stackNew);
-                }
-            }*/
+      case ElectronCollisionTypeExcitation: {
+        if (ndxc == 0) break;
+        atomicAdd(&counts->penning, 1);
+        if (!avalanche) break;
+        cuda_t xp = x, yp = y, zp = z;
+        const double lambda = medium->m_lambdaPenning[level];
+        if (lambda > Small) {
+          cuda_t dx, dy, dz;
+          RndmDirectionGPU(dx, dy, dz, PenningTransfer::Radius(lambda, RndmUniformPosGPU()));
+          xp += dx;
+          yp += dy;
+          zp += dz;
+          cuda_t ax, ay, az;
+          MediumGPU* at = nullptr;
+          int st = 0;
+          m_sensor->ElectricField(xp, yp, zp, ax, ay, az, at, st);
+          if (st != 0 || !at || !m_sensor->IsInArea(xp, yp, zp)) break;
+        }
+        atomicAdd(&counts->ions, 1);
+        AddToStack(raw_ptr_stack_new, num_new_particles, thread_idx,
+                   new_status_array, xp, yp, zp, t, secondaries_energy[0],
+                   Particle::Electron);
         break;
+      }
       // Super-elastic collision
       case ElectronCollisionTypeSuperelastic:
       // Virtual/null collision
@@ -1012,6 +952,9 @@ __global__ void TransportElectron(
     }
 
     // Continue with the next electron/hole?
+    kx = kx1;
+    ky = ky1;
+    kz = kz1;
     // GPUREMOVE m_nCollSKip
     if (!ok || nCollTemp > 100 ||
                 cstype == ElectronCollisionTypeIonisation ||
@@ -1022,9 +965,6 @@ __global__ void TransportElectron(
                 (m_plotAttachments && cstype == ElectronCollisionTypeAttachment)*/) {
       break;
     }
-    kx = kx1;
-    ky = ky1;
-    kz = kz1;
   }
 
   if (!ok) return;
@@ -1064,8 +1004,12 @@ bool AvalancheMicroscopicGPU::transportParticleStack(
       stackOldGPU, stackNewGPU, activeIndexArray, newIndexArray, m_sensor,
       aval_ptr->m_deltaCut, id, c1, c2, fLim, fInv, numActiveParticles,
       aval_ptr->m_doSignal, aval_ptr->m_integrateWeightingField,
-      debug_electron);
-  cudaDeviceSynchronize();
+      aval, aval_ptr->m_hasTimeWindow, aval_ptr->m_tMin, aval_ptr->m_tMax,
+      counters, debug_electron);
+  if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess || counters->failed) {
+    std::cerr << "CUDA collision failed: check energy range and secondary capacity.\n";
+    return false;
+  }
 
   return true;
 }

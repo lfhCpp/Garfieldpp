@@ -58,6 +58,9 @@ garfield_add_test(Exceptions.test SOURCE Exceptions.test.cpp
                   LABELS "quick;unit")
 garfield_add_test(Numerics.test SOURCE Numerics.test.cpp LABELS "quick;unit")
 garfield_add_test(SharedCells.test SOURCE SharedCells.test.cpp LABELS "quick;unit")
+garfield_add_test(MicroscopicBatch.test SOURCE MicroscopicBatch.test.cpp LABELS "quick;physics")
+garfield_add_test(MicroscopicCascade.test SOURCE MicroscopicCascade.test.cpp LABELS "quick;physics"
+                  ENVIRONMENT "GARFIELD_INSTALL=${_datadir};OMP_NUM_THREADS=4")
 garfield_add_test(BridgeHitting.test SOURCE BridgeHitting.test.cpp LABELS "quick;unit")
 garfield_add_test(StepSizeHint.test SOURCE StepSizeHint.test.cpp LABELS "quick;unit"
                   ENVIRONMENT "GARFIELD_MAP_DIR=${PROJECT_SOURCE_DIR}/Examples")

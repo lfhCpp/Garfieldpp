@@ -1,10 +1,12 @@
 #include <cstddef>
+#include <stdexcept>
 
 #include "GPUFunctions.h"
 #include "Garfield/GarfieldConstants.hh"
 #include "Garfield/MediumMagboltz.hh"
 #include "MediumGPU.h"
 #include "RandomGPU.h"
+#include "Garfield/PenningTransfer.hh"
 
 namespace Garfield {
 
@@ -39,14 +41,14 @@ __device__ double MediumGPU::GetElectronCollisionRate__MediumMagboltz(
   // #endif
 
   // Get the energy interval.
-  if (e < m_eHigh) {
+  if (e < m_eHigh || m_eMax <= m_eHigh) {
     // Linear binning
-    return m_cfTot[int(e * m_eStepInv)];
+    return m_cfTot[min(m_numcfTot - 1, int(e * m_eStepInv))];
   }
 
   // Logarithmic binning
   const double eLog = log(e);
-  int iE = int((eLog - m_eHighLog) / m_lnStep);
+  int iE = min(m_numcfTotLog - 1, int((eLog - m_eHighLog) / m_lnStep));
   // Calculate the collision rate by log-log interpolation.
   const double fmax = m_cfTotLog[iE];
   const cuda_t fmin =
@@ -60,32 +62,21 @@ __device__ bool MediumGPU::ElectronCollision(
     const cuda_t e, int& type, int& level, double& e1, double& dx, double& dy,
     double& dz, Particle* secondaries_type, cuda_t* secondaries_energy,
     int& num_secondaries, int& ndxc, int& band) {
+  num_secondaries = ndxc = 0;
   band = 0;
   if (e <= 0.) {
     printf("MediumGPU::ElectronCollision: Invalid energy.\n");
     return false;
   }
   // Check if the electron energy is within the currently set range.
-  if (e > m_eMax) {
-    printf(
-        "MediumGPU::GetElectronCollision:\n    Provided energy (%f"
-        " eV) exceeds current energy range.\n"
-        "    Increasing energy range to %f eV.\n",
-        e, 1.05 * e);
-    printf("******** NOT IMPLEMENTED YET ********");
-    // TODO GPU SetMaxElectronEnergy(1.05 * e);
-  }
-  // TODO GPU If necessary, update the collision rates table.
-  // if (!Update()) return false;
-  // secondaries.clear();
-
+  if (e > m_eMax) return false;
   double angCut = 1.;
   double angPar = 0.5;
 
-  if (e < m_eHigh) {
+  if (e < m_eHigh || m_eMax <= m_eHigh) {
     // Linear binning
     // Get the energy interval.
-    const int iE = int(e * m_eStepInv);
+    const int iE = min(m_numcfTot - 1, int(e * m_eStepInv));
 
     // Sample the scattering process.
     const double r = RndmUniformGPU();
@@ -144,7 +135,7 @@ __device__ bool MediumGPU::ElectronCollision(
   // Get the energy loss for this process.
   double loss = m_energyLoss[level];
 
-  if (type == ElectronCollisionTypeVirtual) return true;
+  if (type == ElectronCollisionTypeVirtual) { e1 = e; return true; }
 
   if (type == ElectronCollisionTypeIonisation) {
     // Sample the secondary electron energy according to
@@ -158,30 +149,17 @@ __device__ bool MediumGPU::ElectronCollision(
       // Rescaling (SST)
       // esec = w * pow(esec / w, 0.9524);
     }
-    // TODO GPU ??
-    /*else if (m_useGreenSawada) {
-      const double gs = m_parGreenSawada[igas][0];
-      const double gb = m_parGreenSawada[igas][1];
-      const double w = gs * e / (e + gb);
-      const double ts = m_parGreenSawada[igas][2];
-      const double ta = m_parGreenSawada[igas][3];
-      const double tb = m_parGreenSawada[igas][4];
-      const double esec0 = ts - ta / (e + tb);
-      const double r = RndmUniform();
-      esec = esec0 + w * tan((r - 1.) * atan(esec0 / w) +
-                             r * atan((0.5 * (e - loss) - esec0) / w));
-    } else {
-      esec = RndmUniform() * (e - loss);
-    }*/
+    // Uniform splitting if Opal-Beaty is disabled.
+    else {
+      esec = RndmUniformGPU() * (e - loss);
+    }
     if (esec <= 0) esec = Small;
     loss += esec;
 
     // Add the secondary electron.
     secondaries_type[num_secondaries] = Particle::Electron;
     secondaries_energy[num_secondaries++] = esec;
-    // Add the ion
-    secondaries_type[num_secondaries] = Particle::Ion;
-    secondaries_energy[num_secondaries++] = 0;
+    // The CUDA stack only transports electrons.
 
     bool fluorescence = false;
     if (m_yFluorescence[level] > Small) {
@@ -193,6 +171,7 @@ __device__ bool MediumGPU::ElectronCollision(
       if (m_nAuger2[level] > 0) {
         const double eav = m_eAuger2[level] / m_nAuger2[level];
         for (std::size_t i = 0; i < m_nAuger2[level]; ++i) {
+          if (num_secondaries >= MAXCREATEDPARTICLES) return false;
           secondaries_type[num_secondaries] = Particle::Electron;
           secondaries_energy[num_secondaries++] = eav;
         }
@@ -200,6 +179,7 @@ __device__ bool MediumGPU::ElectronCollision(
       if (m_nFluorescence[level] > 0) {
         const double eav = m_eFluorescence[level] / m_nFluorescence[level];
         for (std::size_t i = 0; i < m_nFluorescence[level]; ++i) {
+          if (num_secondaries >= MAXCREATEDPARTICLES) return false;
           secondaries_type[num_secondaries] = Particle::Electron;
           secondaries_energy[num_secondaries++] = eav;
         }
@@ -207,49 +187,23 @@ __device__ bool MediumGPU::ElectronCollision(
     } else if (m_nAuger1[level] > 0) {
       const double eav = m_eAuger1[level] / m_nAuger1[level];
       for (std::size_t i = 0; i < m_nAuger1[level]; ++i) {
+        if (num_secondaries >= MAXCREATEDPARTICLES) return false;
         secondaries_type[num_secondaries] = Particle::Electron;
         secondaries_energy[num_secondaries++] = eav;
       }
     }
   }
-  // TODO GPU ???
-  /*else if (type == ElectronCollisionTypeExcitation) {
-    // Follow the de-excitation cascade (if switched on).
-    if (m_useDeexcitation && m_iDeexcitation[level] >= 0) {
-      int fLevel = 0;
-      ComputeDeexcitationInternal(m_iDeexcitation[level], fLevel, secondaries);
-    } else if (m_usePenning) {
-      // Simplified treatment of Penning ionisation.
-      // If the energy threshold of this level exceeds the
-      // ionisation potential of one of the gases,
-      // create a new electron (with probability rPenning).
-      if (m_debug) {
-        std::cout << m_className << "::ElectronCollision:\n"
-                  << "    Level: " << level << "\n"
-                  << "    Ionization potential: " << m_minIonPot << "\n"
-                  << "    Excitation energy: " << loss * m_rgas[igas] << "\n"
-                  << "    Penning probability: " << m_rPenning[level] << "\n";
-      }
-      if (loss * m_rgas[igas] > m_minIonPot &&
-          RndmUniform() < m_rPenning[level]) {
-        // The energy of the secondary electron is assumed to be given by
-        // the difference of excitation and ionisation threshold.
-        double esec = loss * m_rgas[igas] - m_minIonPot;
-        if (esec <= 0) esec = Small;
-        // Add the secondary electron to the list.
-        Secondary secondary;
-        secondary.type = Particle::Electron;
-        secondary.energy = esec;
-        if (m_lambdaPenning[level] > Small) {
-          // Uniform distribution within a sphere of radius lambda
-          secondary.distance =
-              m_lambdaPenning[level] * std::cbrt(RndmUniformPos());
-        }
-        secondaries.push_back(std::move(secondary));
-        ++m_nPenning;
-      }
+  else if (type == ElectronCollisionTypeExcitation && m_usePenning &&
+           loss * m_rgas[igas] > m_minIonPot && m_rPenning[level] > 0.) {
+    const double energy = PenningTransfer::Energy(
+        loss * m_rgas[igas], m_minIonPot, m_rPenning[level], RndmUniformGPU());
+    if (energy > 0.) {
+      ndxc = 1;
+      secondaries_type[0] = Particle::Electron;
+      secondaries_energy[0] = energy;
+      num_secondaries = 1;
     }
-  }*/
+  }
 
   if (e < loss) loss = e - 0.0001;
 
@@ -352,12 +306,16 @@ double MediumGas::CreateGPUTransferObject(MediumGPU*& med_gpu) {
 }
 
 double MediumMagboltz::CreateGPUTransferObject(MediumGPU*& med_gpu) {
+  if (m_useDeexcitation || m_useGreenSawada)
+    throw std::invalid_argument("CUDA does not implement cascades or Green-Sawada");
   checkCudaErrors(cudaMallocManaged(&med_gpu, sizeof(MediumGPU)));
   double alloc{sizeof(MediumGPU)};
 
   alloc += Medium::CreateGPUTransferObject(med_gpu);
   alloc += MediumGas::CreateGPUTransferObject(med_gpu);
 
+  med_gpu->m_usePenning = m_usePenning && !m_useDeexcitation;
+  med_gpu->m_minIonPot = m_minIonPot;
   med_gpu->m_eHighLog = m_eHighLog;
   med_gpu->m_lnStep = m_lnStep;
   med_gpu->m_eHigh = m_eHigh;
@@ -387,6 +345,8 @@ double MediumMagboltz::CreateGPUTransferObject(MediumGPU*& med_gpu) {
       med_gpu->m_numscatCutLogIdx);
 
   for (std::size_t i = 0; i < Magboltz::nMaxLevels; i++) {
+    med_gpu->m_rPenning[i] = m_usePenning ? m_rPenning[i] : 0.;
+    med_gpu->m_lambdaPenning[i] = m_usePenning ? m_lambdaPenning[i] : 0.;
     med_gpu->m_csType[i] = m_csType[i];
     med_gpu->m_wOpalBeaty[i] = m_wOpalBeaty[i];
     med_gpu->m_yFluorescence[i] = m_yFluorescence[i];

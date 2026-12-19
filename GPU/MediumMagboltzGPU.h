@@ -26,6 +26,10 @@ bool m_useOpalBeaty{true};
 /// Sample secondary electron energies using Green-Sawada parameterisation
 bool m_useGreenSawada{false};
 int m_csType[Garfield::Magboltz::nMaxLevels];
+bool m_usePenning;
+double m_minIonPot;
+double m_rPenning[Garfield::Magboltz::nMaxLevels];
+double m_lambdaPenning[Garfield::Magboltz::nMaxLevels];
 double m_energyLoss[Garfield::Magboltz::nMaxLevels];
 
 double** m_scatPar{nullptr};

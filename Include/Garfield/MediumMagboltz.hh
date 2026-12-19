@@ -18,6 +18,8 @@ namespace Garfield {
 ///  - http://magboltz.web.cern.ch/magboltz/
 
 class MediumMagboltz : public MediumGas {
+  friend class MicroscopicBatch;
+  friend class MicroscopicCascade;
  public:
   /// Default constructor.
   MediumMagboltz();

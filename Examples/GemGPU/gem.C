@@ -34,7 +34,7 @@ int main(int argc, char* argv[]) {
   // Set the Penning transfer efficiency.
   constexpr double rPenning = 0.51;
   constexpr double lambdaPenning = 0.;
-  // Penning transfer is not supported by the GPU - so disable for comparisons
+  // Optional simplified Penning model (configure before the GPU transfer).
   // gas.EnablePenningTransfer(rPenning, lambdaPenning, "ar");
   // Load the ion mobilities.
   gas.LoadIonMobility("IonMobility_Ar+_Ar.txt");

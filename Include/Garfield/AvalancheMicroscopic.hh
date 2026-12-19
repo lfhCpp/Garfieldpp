@@ -205,6 +205,8 @@ class AvalancheMicroscopic {
     ni = m_nIons;
   }
   /// Return the number of electrons and ions in the avalanche.
+  /// Simplified Penning transfers sampled by the latest CUDA transport.
+  unsigned int GetNumberOfPenningTransfersGPU() const { return m_nPenningGPU; }
   void GetAvalancheSizeGPU(int& ne, int& ni) const {
     ne = m_nElectronsGPU;
     ni = m_nIonsGPU;
@@ -559,6 +561,7 @@ class AvalancheMicroscopic {
   int m_nNegativeIons{0};
 
   /// Number of electrons produced
+  unsigned int m_nPenningGPU{0};
   int m_nElectronsGPU{0};
   /// Number of holes produced
   int m_nHolesGPU{0};
