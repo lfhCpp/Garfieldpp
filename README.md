@@ -113,3 +113,8 @@ Garfield++ can optionally solve the sparse FEM systems assembled by
 opt-in and keeps the CPU backend as the default. See [CUDA_Poisson.md](CUDA_Poisson.md)
 for build instructions, API usage, CPU/CUDA comparison examples, and measured
 limits.
+
+For translated or mirrored FEM cells with identical local matrices,
+[`SparseSPDSolver::ComputeSharedCells`](CUDA_Poisson.md#repeated-fem-cells-with-a-shared-stiffness-matrix)
+shares one stiffness matrix across cells on CPU or CUDA. The global
+potential can vary across the mesh.

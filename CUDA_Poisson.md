@@ -220,3 +220,60 @@ this GitHub snapshot because GitHub rejects individual files larger than
 100 MiB. It is unrelated to the 2D/3D Poisson CUDA examples in this package;
 obtain it from the Garfield++ 2026.10 upstream source if you need the
 ResistiveMicromegas example.
+
+## Repeated FEM cells with a shared stiffness matrix
+
+Use `Garfield::Numerics::LinAlg::SparseSPDSolver::ComputeSharedCells`
+when many translated or reflected cells have the same local stiffness
+matrix K. Each cell has its own map P from global to local degrees of
+freedom. The solver applies the sum of Pᵀ K P over all cells without
+building a global CSR matrix. Charges and potentials can differ between
+cells. Only nodes with the same global index share a potential.
+
+The caller supplies one local CSR with both triangles, the maps and the
+global right-hand side. This interface does not infer maps from a COMSOL
+file. Apply Dirichlet elimination before setup and include prescribed
+potential contributions in the right-hand side.
+
+```cpp
+#include <vector>
+#include "Garfield/Numerics.hh"
+
+int main() {
+  Garfield::Numerics::LinAlg::SparseSPDSolver solver;
+  // Uncomment for a CUDA build on a machine with a working GPU.
+  // solver.SetUseCuda(true);
+  solver.SetTolerance(1.e-10);
+  solver.SetMaxIterations(10000);
+  // K = [[2,-1],[-1,3]]. The second cell is reflected about node 1.
+  const std::vector<size_t> row = {0, 2, 4};
+  const std::vector<int> col = {0, 1, 0, 1};
+  const std::vector<double> val = {2., -1., -1., 3.};
+  const std::vector<std::vector<int>> cells = {{0, 1}, {2, 1}};
+  if (!solver.ComputeSharedCells(3, row, col, val, cells)) return 1;
+  std::vector<double> x;
+  if (!solver.Solve({0., 8., 4.}, x)) return 2;  // x = (1, 2, 3)
+  // Reuse the operator when only the charge distribution changes.
+  if (!solver.Solve({1., 4., 1.}, x)) return 3;  // x = (1, 1, 1)
+}
+```
+
+- Use zero-based indices. All maps must have one entry per local row.
+  Use -1 only for an empty row with no column entries. Within a cell,
+  active indices must be distinct. Together the maps must cover all
+  global indices. The flattened maps and local nonzero count must each
+  fit in a signed 32-bit integer.
+- The global operator must be symmetric positive definite. Setup checks
+  the layout and global diagonal but does not prove positive definiteness.
+  Every copy of a shared node contributes to the product and diagonal.
+- Both backends use double-precision Jacobi-PCG for shared cells,
+  independently of the Eigen mode. CPU is the default. CUDA retains the
+  previous solution for subsequent solves. Recompute the operator when
+  the geometry, coefficients or maps change. Failed setup clears it.
+- Storage scales with one local CSR, the flattened maps and global
+  vectors. The extra map lookups can increase computation time. Use
+  ordinary `Compute` for matrices that vary between cells.
+
+With tests enabled, run `ctest --test-dir build-cuda -R SharedCells`
+for the CPU path. On a CUDA host run
+`./build-cuda/Tests/SharedCells.test --cuda` for the GPU path.

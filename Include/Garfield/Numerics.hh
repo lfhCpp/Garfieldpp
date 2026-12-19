@@ -194,6 +194,18 @@ class SparseSPDSolver {
   /// preconditioner setup (iterative mode).
   bool Compute(const size_t n, const std::vector<size_t>& rowStart,
                const std::vector<int>& cols, const std::vector<double>& vals);
+  /// Prepare A = sum_t P_t^T K P_t without assembling the global CSR.
+  /// K is one local CSR (both triangles). cells[t][k] is the zero-based
+  /// global index of local node k, or -1 for an empty row and column.
+  /// Each cell map must be injective on active nodes and their union
+  /// must cover [0, n). Shared indices across cells couple the cells.
+  /// A must be SPD. Always uses Jacobi-PCG, regardless of SetMode.
+  /// Call SetUseCuda before setup to select the CUDA implementation.
+  /// Inputs can be released after setup. Failure invalidates the solver.
+  bool ComputeSharedCells(const size_t n, const std::vector<size_t>& rowStart,
+                          const std::vector<int>& cols,
+                          const std::vector<double>& vals,
+                          const std::vector<std::vector<int>>& cells);
   /// Solve Ax = b: a pair of triangular solves (direct mode) or a
   /// preconditioned conjugate-gradient run (iterative mode).
   bool Solve(const std::vector<double>& b, std::vector<double>& x) const;

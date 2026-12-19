@@ -57,6 +57,7 @@ garfield_add_test(Symmetry.test SOURCE Symmetry.test.cpp LABELS "quick;unit")
 garfield_add_test(Exceptions.test SOURCE Exceptions.test.cpp
                   LABELS "quick;unit")
 garfield_add_test(Numerics.test SOURCE Numerics.test.cpp LABELS "quick;unit")
+garfield_add_test(SharedCells.test SOURCE SharedCells.test.cpp LABELS "quick;unit")
 garfield_add_test(BridgeHitting.test SOURCE BridgeHitting.test.cpp LABELS "quick;unit")
 garfield_add_test(StepSizeHint.test SOURCE StepSizeHint.test.cpp LABELS "quick;unit"
                   ENVIRONMENT "GARFIELD_MAP_DIR=${PROJECT_SOURCE_DIR}/Examples")

@@ -9,6 +9,8 @@ namespace Garfield {
 namespace Numerics {
 namespace LinAlg {
 
+struct SharedCellMatrix;
+
 /// GPU conjugate-gradient solver for a CSR SPD matrix with Jacobi
 /// preconditioning. The matrix and work vectors remain on the device
 /// between right-hand-side solves.
@@ -22,6 +24,7 @@ class CudaSparsePcg {
   bool Compute(const size_t n, const std::vector<size_t>& rowStart,
                const std::vector<int>& cols,
                const std::vector<double>& vals);
+  bool ComputeSharedCells(const SharedCellMatrix& matrix);
   bool Solve(const std::vector<double>& b, std::vector<double>& x,
              const double tolerance, const unsigned int maxIterations,
              unsigned int& iterations, double& relativeResidual) const;

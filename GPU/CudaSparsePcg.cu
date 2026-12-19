@@ -1,4 +1,5 @@
 #include "CudaSparsePcg.h"
+#include "SharedCellMatrix.hh"
 
 #include <cuda_runtime.h>
 
@@ -22,6 +23,20 @@ bool Check(const cudaError_t status, const char* operation) {
   std::cerr << "CudaSparsePcg: " << operation << ": "
             << cudaGetErrorString(status) << "\n";
   return false;
+}
+
+__global__ void SharedSpmv(const SharedCellView matrix, const double* x,
+                           double* y, const size_t n) {
+  const size_t row = blockIdx.x * blockDim.x + threadIdx.x;
+  if (row < n) y[row] = matrix.Row(static_cast<int>(row), x);
+}
+
+template <typename T>
+bool Upload(T*& dst, const std::vector<T>& src, const char* label) {
+  const size_t bytes = src.size() * sizeof(T);
+  return Check(cudaMalloc(&dst, bytes), label) &&
+         Check(cudaMemcpy(dst, src.data(), bytes, cudaMemcpyHostToDevice),
+               label);
 }
 
 __global__ void Spmv(const int64_t* rowStart, const int* cols,
@@ -100,9 +115,10 @@ __global__ void UpdateDirection(double* p, const double* z,
 
 struct CudaSparsePcg::Impl {
   size_t n = 0;
-  size_t nnz = 0;
   bool hasSolution = false;
   size_t nBlocks = 0;
+  SharedCellView view{};
+  int *offset = nullptr, *ids = nullptr, *head = nullptr, *next = nullptr;
   int64_t* rowStart = nullptr;
   int* cols = nullptr;
   double* vals = nullptr;
@@ -117,18 +133,44 @@ struct CudaSparsePcg::Impl {
   double* scalar = nullptr;
 
   ~Impl() {
-    cudaFree(rowStart);
-    cudaFree(cols);
-    cudaFree(vals);
-    cudaFree(diagonal);
-    cudaFree(b);
-    cudaFree(x);
-    cudaFree(r);
-    cudaFree(z);
-    cudaFree(p);
-    cudaFree(q);
-    cudaFree(partial);
-    cudaFree(scalar);
+    if (offset) cudaFree(offset);
+    if (ids) cudaFree(ids);
+    if (head) cudaFree(head);
+    if (next) cudaFree(next);
+    if (rowStart) cudaFree(rowStart);
+    if (cols) cudaFree(cols);
+    if (vals) cudaFree(vals);
+    if (diagonal) cudaFree(diagonal);
+    if (b) cudaFree(b);
+    if (x) cudaFree(x);
+    if (r) cudaFree(r);
+    if (z) cudaFree(z);
+    if (p) cudaFree(p);
+    if (q) cudaFree(q);
+    if (partial) cudaFree(partial);
+    if (scalar) cudaFree(scalar);
+  }
+
+  bool AllocateWorkspace(const std::vector<double>& diag) {
+    const size_t bytes = n * sizeof(double);
+    return Upload(diagonal, diag, "upload diagonal") &&
+           Check(cudaMalloc(&b, bytes), "allocate rhs") &&
+           Check(cudaMalloc(&x, bytes), "allocate solution") &&
+           Check(cudaMalloc(&r, bytes), "allocate residual") &&
+           Check(cudaMalloc(&z, bytes), "allocate z") &&
+           Check(cudaMalloc(&p, bytes), "allocate p") &&
+           Check(cudaMalloc(&q, bytes), "allocate q") &&
+           Check(cudaMalloc(&partial, nBlocks * sizeof(double)),
+                 "allocate reduction workspace") &&
+           Check(cudaMalloc(&scalar, sizeof(double)), "allocate scalar");
+  }
+
+  void Multiply(const double* input) const {
+    if (offset) {
+      SharedSpmv<<<nBlocks, kBlockSize>>>(view, input, q, n);
+    } else {
+      Spmv<<<nBlocks, kBlockSize>>>(rowStart, cols, vals, input, q, n);
+    }
   }
 
   bool Dot(const double* a, const double* other, double& result) const {
@@ -162,9 +204,8 @@ bool CudaSparsePcg::Compute(const size_t n,
   std::cout << "CudaSparsePcg: using " << properties.name << ", n=" << n
             << ", nnz=" << vals.size() << "\n";
 
+  m_impl = std::make_unique<Impl>();
   m_impl->n = n;
-  m_impl->nnz = vals.size();
-  m_impl->hasSolution = false;
   m_impl->nBlocks = (n + kBlockSize - 1) / kBlockSize;
   std::vector<int64_t> offsets(n + 1);
   for (size_t i = 0; i <= n; ++i) offsets[i] = rowStart[i];
@@ -180,38 +221,25 @@ bool CudaSparsePcg::Compute(const size_t n,
     }
   }
 
-  const size_t nnz = vals.size();
-  if (!Check(cudaMalloc(&m_impl->rowStart, (n + 1) * sizeof(int64_t)),
-             "allocate row offsets") ||
-      !Check(cudaMalloc(&m_impl->cols, nnz * sizeof(int)),
-             "allocate column indices") ||
-      !Check(cudaMalloc(&m_impl->vals, nnz * sizeof(double)),
-             "allocate matrix values") ||
-      !Check(cudaMalloc(&m_impl->diagonal, n * sizeof(double)),
-             "allocate diagonal") ||
-      !Check(cudaMalloc(&m_impl->b, n * sizeof(double)), "allocate rhs") ||
-      !Check(cudaMalloc(&m_impl->x, n * sizeof(double)), "allocate solution") ||
-      !Check(cudaMalloc(&m_impl->r, n * sizeof(double)), "allocate residual") ||
-      !Check(cudaMalloc(&m_impl->z, n * sizeof(double)), "allocate z") ||
-      !Check(cudaMalloc(&m_impl->p, n * sizeof(double)), "allocate p") ||
-      !Check(cudaMalloc(&m_impl->q, n * sizeof(double)), "allocate q") ||
-      !Check(cudaMalloc(&m_impl->partial, m_impl->nBlocks * sizeof(double)),
-             "allocate reduction workspace") ||
-      !Check(cudaMalloc(&m_impl->scalar, sizeof(double)),
-             "allocate scalar")) return false;
+  return Upload(m_impl->rowStart, offsets, "upload row offsets") &&
+         Upload(m_impl->cols, cols, "upload column indices") &&
+         Upload(m_impl->vals, vals, "upload matrix values") &&
+         m_impl->AllocateWorkspace(diagonal);
+}
 
-  return Check(cudaMemcpy(m_impl->rowStart, offsets.data(),
-                          (n + 1) * sizeof(int64_t), cudaMemcpyHostToDevice),
-               "copy row offsets") &&
-         Check(cudaMemcpy(m_impl->cols, cols.data(), nnz * sizeof(int),
-                          cudaMemcpyHostToDevice),
-               "copy column indices") &&
-         Check(cudaMemcpy(m_impl->vals, vals.data(), nnz * sizeof(double),
-                          cudaMemcpyHostToDevice),
-               "copy matrix values") &&
-         Check(cudaMemcpy(m_impl->diagonal, diagonal.data(),
-                          n * sizeof(double), cudaMemcpyHostToDevice),
-               "copy diagonal");
+bool CudaSparsePcg::ComputeSharedCells(const SharedCellMatrix& matrix) {
+  m_impl = std::make_unique<Impl>();
+  auto& d = *m_impl;
+  d.n = matrix.head.size();
+  d.nBlocks = (d.n + kBlockSize - 1) / kBlockSize;
+  if (!Upload(d.offset, matrix.offset, "upload local offsets") ||
+      !Upload(d.cols, matrix.column, "upload local columns") ||
+      !Upload(d.vals, matrix.value, "upload local values") ||
+      !Upload(d.ids, matrix.ids, "upload cell maps") ||
+      !Upload(d.head, matrix.head, "upload row heads") ||
+      !Upload(d.next, matrix.next, "upload row links")) return false;
+  d.view = {matrix.width, d.offset, d.cols, d.ids, d.head, d.next, d.vals};
+  return d.AllocateWorkspace(matrix.diagonal);
 }
 
 bool CudaSparsePcg::Solve(const std::vector<double>& rhs,
@@ -247,8 +275,7 @@ bool CudaSparsePcg::Solve(const std::vector<double>& rhs,
   double residual2 = bnorm2;
   if (useWarmStart) {
     // Reuse the previous solution, but recompute the residual for this RHS.
-    Spmv<<<m_impl->nBlocks, kBlockSize>>>(m_impl->rowStart, m_impl->cols,
-                                         m_impl->vals, m_impl->x, m_impl->q, n);
+    m_impl->Multiply(m_impl->x);
     if (!Check(cudaGetLastError(), "launch warm-start residual SpMV")) return false;
     ResidualFromProduct<<<m_impl->nBlocks, kBlockSize>>>(
         m_impl->b, m_impl->q, m_impl->r, n);
@@ -288,8 +315,7 @@ bool CudaSparsePcg::Solve(const std::vector<double>& rhs,
   if (!m_impl->Dot(m_impl->r, m_impl->z, rz) || !(rz > 0.) || !std::isfinite(rz)) return false;
   bool converged = false;
   for (unsigned int iter = 0; iter < maxIterations && !converged; ++iter) {
-    Spmv<<<m_impl->nBlocks, kBlockSize>>>(m_impl->rowStart, m_impl->cols,
-                                         m_impl->vals, m_impl->p, m_impl->q, n);
+    m_impl->Multiply(m_impl->p);
     if (!Check(cudaGetLastError(), "launch CSR matrix-vector product")) {
       return false;
     }

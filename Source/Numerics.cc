@@ -1,4 +1,5 @@
 #include "Garfield/Numerics.hh"
+#include "SharedCellMatrix.hh"
 
 #ifdef USEGPU
 #include "CudaSparsePcg.h"
@@ -1244,6 +1245,56 @@ std::string Backend() {
 #endif
 }
 
+namespace {
+template <typename Matrix>
+bool SolvePcg(const Matrix& matrix, const std::vector<double>& b,
+              std::vector<double>& x, const double tolerance,
+              const unsigned int maxIterations) {
+  const size_t n = b.size();
+  const double bnorm2 = std::inner_product(b.begin(), b.end(), b.begin(), 0.);
+  if (bnorm2 <= 0.) {
+    x.assign(n, 0.);
+    return true;
+  }
+  // Preconditioned conjugate-gradient iteration.
+  x.assign(n, 0.);
+  std::vector<double> r = b;
+  std::vector<double> z(n, 0.);
+  std::vector<double> q(n, 0.);
+  matrix.Precondition(r, z);
+  std::vector<double> p = z;
+  double rz = std::inner_product(r.begin(), r.end(), z.begin(), 0.);
+  const double tol2 = tolerance * tolerance * bnorm2;
+  for (unsigned int iter = 0; iter < maxIterations; ++iter) {
+    matrix.Multiply(p, q);
+    const double pq = std::inner_product(p.begin(), p.end(), q.begin(), 0.);
+    if (!(pq > 0.) || !std::isfinite(pq)) {
+      std::cerr << "LinAlg::SparseSPDSolver::Solve:\n"
+                << "    Matrix is not positive definite.\n";
+      return false;
+    }
+    const double alpha = rz / pq;
+    double rnorm2 = 0.;
+    for (size_t i = 0; i < n; ++i) {
+      x[i] += alpha * p[i];
+      r[i] -= alpha * q[i];
+      rnorm2 += r[i] * r[i];
+    }
+    if (rnorm2 <= tol2) return true;
+    matrix.Precondition(r, z);
+    const double rzNew = std::inner_product(r.begin(), r.end(), z.begin(), 0.);
+    const double beta = rzNew / rz;
+    rz = rzNew;
+    for (size_t i = 0; i < n; ++i) p[i] = z[i] + beta * p[i];
+  }
+  std::cerr << "LinAlg::SparseSPDSolver::Solve:\n"
+            << "    No convergence within " << maxIterations
+            << " iterations.\n";
+  return false;
+}
+
+}  // namespace
+
 #ifdef GARFIELD_USE_EIGEN
 
 namespace {
@@ -1275,6 +1326,7 @@ Eigen::MatrixXd ToMatrix(const std::vector<std::vector<double> >& a) {
 }  // namespace
 
 struct SparseSPDSolver::Impl {
+  std::unique_ptr<SharedCellMatrix> shared;
   /// Matrix (kept alive because the iterative solver references it).
   Eigen::SparseMatrix<double> mat;
   Eigen::SimplicialLDLT<Eigen::SparseMatrix<double> > ldlt;
@@ -1293,6 +1345,7 @@ bool SparseSPDSolver::Compute(const size_t n,
                               const std::vector<size_t>& rowStart,
                               const std::vector<int>& cols,
                               const std::vector<double>& vals) {
+  m_impl->shared.reset();
   m_impl->n = 0;
 #ifdef USEGPU
   m_impl->useCuda = false;
@@ -1362,6 +1415,9 @@ bool SparseSPDSolver::Solve(const std::vector<double>& b,
   if (m_impl->n == 0 || b.size() != m_impl->n) {
     std::cerr << "LinAlg::SparseSPDSolver::Solve: Solver not ready.\n";
     return false;
+  }
+  if (m_impl->shared) {
+    return SolvePcg(*m_impl->shared, b, x, m_tolerance, m_nMaxIterations);
   }
 #ifdef USEGPU
   if (m_impl->useCuda) {
@@ -1476,6 +1532,7 @@ bool InvertComplex(std::vector<std::vector<std::complex<double> > >& a) {
 #else
 
 struct SparseSPDSolver::Impl {
+  std::unique_ptr<SharedCellMatrix> shared;
   size_t n = 0;
   /// Matrix in compressed-sparse-row format.
   std::vector<size_t> rowStart;
@@ -1524,6 +1581,8 @@ bool SparseSPDSolver::Compute(const size_t n,
                               const std::vector<size_t>& rowStart,
                               const std::vector<int>& cols,
                               const std::vector<double>& vals) {
+  m_impl->shared.reset();
+  m_impl->n = 0;
 #ifdef USEGPU
   m_impl->useCuda = false;
   m_impl->cuda.reset();
@@ -1563,6 +1622,9 @@ bool SparseSPDSolver::Solve(const std::vector<double>& b,
     std::cerr << "LinAlg::SparseSPDSolver::Solve: Solver not ready.\n";
     return false;
   }
+  if (m_impl->shared) {
+    return SolvePcg(*m_impl->shared, b, x, m_tolerance, m_nMaxIterations);
+  }
 #ifdef USEGPU
   if (m_impl->useCuda) {
     unsigned int iterations = 0;
@@ -1571,46 +1633,7 @@ bool SparseSPDSolver::Solve(const std::vector<double>& b,
                                iterations, residual);
   }
 #endif
-  const double bnorm2 = std::inner_product(b.begin(), b.end(), b.begin(), 0.);
-  if (bnorm2 <= 0.) {
-    x.assign(n, 0.);
-    return true;
-  }
-  // Preconditioned conjugate-gradient iteration.
-  x.assign(n, 0.);
-  std::vector<double> r = b;
-  std::vector<double> z(n, 0.);
-  std::vector<double> q(n, 0.);
-  m_impl->Precondition(r, z);
-  std::vector<double> p = z;
-  double rz = std::inner_product(r.begin(), r.end(), z.begin(), 0.);
-  const double tol2 = m_tolerance * m_tolerance * bnorm2;
-  for (unsigned int iter = 0; iter < m_nMaxIterations; ++iter) {
-    m_impl->Multiply(p, q);
-    const double pq = std::inner_product(p.begin(), p.end(), q.begin(), 0.);
-    if (pq <= 0.) {
-      std::cerr << "LinAlg::SparseSPDSolver::Solve:\n"
-                << "    Matrix is not positive definite.\n";
-      return false;
-    }
-    const double alpha = rz / pq;
-    double rnorm2 = 0.;
-    for (size_t i = 0; i < n; ++i) {
-      x[i] += alpha * p[i];
-      r[i] -= alpha * q[i];
-      rnorm2 += r[i] * r[i];
-    }
-    if (rnorm2 < tol2) return true;
-    m_impl->Precondition(r, z);
-    const double rzNew = std::inner_product(r.begin(), r.end(), z.begin(), 0.);
-    const double beta = rzNew / rz;
-    rz = rzNew;
-    for (size_t i = 0; i < n; ++i) p[i] = z[i] + beta * p[i];
-  }
-  std::cerr << "LinAlg::SparseSPDSolver::Solve:\n"
-            << "    No convergence within " << m_nMaxIterations
-            << " iterations.\n";
-  return false;
+  return SolvePcg(*m_impl, b, x, m_tolerance, m_nMaxIterations);
 }
 
 struct DenseLU::Impl {
@@ -1669,6 +1692,37 @@ bool InvertComplex(std::vector<std::vector<std::complex<double> > >& a) {
 }
 
 #endif
+
+bool SparseSPDSolver::ComputeSharedCells(
+    const size_t n, const std::vector<size_t>& rowStart,
+    const std::vector<int>& cols, const std::vector<double>& vals,
+    const std::vector<std::vector<int>>& cells) {
+  m_impl = std::make_unique<Impl>();
+#ifndef USEGPU
+  if (m_useCuda) {
+    std::cerr << "ComputeSharedCells: CUDA support is not enabled.\n";
+    return false;
+  }
+#endif
+  auto matrix = std::make_unique<SharedCellMatrix>();
+  if (!matrix->Build(n, rowStart, cols, vals, cells)) {
+    std::cerr << "ComputeSharedCells: invalid local CSR, maps or diagonal.\n";
+    return false;
+  }
+#ifdef USEGPU
+  if (m_useCuda) {
+    auto cuda = std::make_unique<CudaSparsePcg>();
+    if (!cuda->ComputeSharedCells(*matrix)) return false;
+    m_impl->cuda = std::move(cuda);
+    m_impl->useCuda = true;
+    m_impl->n = n;
+    return true;
+  }
+#endif
+  m_impl->shared = std::move(matrix);
+  m_impl->n = n;
+  return true;
+}
 
 SparseSPDSolver::SparseSPDSolver() : m_impl(std::make_unique<Impl>()) {}
 SparseSPDSolver::~SparseSPDSolver() = default;
