@@ -1,5 +1,6 @@
 #include "CudaSparsePcg.h"
 #include "SharedCellMatrix.hh"
+#include "TilePcg.cuh"
 
 #include <cuda_runtime.h>
 
@@ -114,6 +115,7 @@ __global__ void UpdateDirection(double* p, const double* z,
 }  // namespace
 
 struct CudaSparsePcg::Impl {
+  std::unique_ptr<tilepcg::Solver> tiled;
   size_t n = 0;
   bool hasSolution = false;
   size_t nBlocks = 0;
@@ -232,6 +234,22 @@ bool CudaSparsePcg::ComputeSharedCells(const SharedCellMatrix& matrix) {
   auto& d = *m_impl;
   d.n = matrix.head.size();
   d.nBlocks = (d.n + kBlockSize - 1) / kBlockSize;
+  const auto* opt = std::getenv("GARFIELD_TILE_PCG");
+  if (opt && std::string(opt) == "1" && matrix.width > 0 &&
+      matrix.ids.size() == size_t(tilepcg::tiles) * matrix.width) {
+    try {
+      auto candidate = std::make_unique<tilepcg::Solver>();
+      if (candidate->setup(matrix)) {
+        d.tiled = std::move(candidate);
+        std::cout << "CudaSparsePcg: using packed FP64 mirror cells.\n";
+        return true;
+      }
+    } catch (const std::exception& e) {
+      std::cerr << "CudaSparsePcg: setup failed: " << e.what() << "\n";
+      m_impl = std::make_unique<Impl>();
+      return false;
+    }
+  }
   if (!Upload(d.offset, matrix.offset, "upload local offsets") ||
       !Upload(d.cols, matrix.column, "upload local columns") ||
       !Upload(d.vals, matrix.value, "upload local values") ||
@@ -254,6 +272,15 @@ bool CudaSparsePcg::Solve(const std::vector<double>& rhs,
     return false;
   }
   const size_t n = m_impl->n;
+  if (m_impl->tiled) {
+    try {
+      return m_impl->tiled->solve(rhs, solution, tolerance, maxIterations,
+                                  iterations, relativeResidual);
+    } catch (const std::exception& e) {
+      std::cerr << "CudaSparsePcg: packed solve failed: " << e.what() << "\n";
+      return false;
+    }
+  }
   const bool useWarmStart = m_impl->hasSolution;
   // If this solve fails, the partially updated vector must not be mistaken for
   // a converged initial guess on a subsequent call.

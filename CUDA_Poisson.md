@@ -299,3 +299,24 @@ reports zero iterations and zero residual. A converged warm start can also
 report zero iterations. The getter returns false and leaves both outputs
 unchanged before a solve, after a failed solve, after matrix setup, or
 after a CPU solve.
+
+### Packed mirror cells (opt-in)
+
+Set `GARFIELD_TILE_PCG=1` before calling `ComputeSharedCells` to try the
+packed CUDA solver. The default path is unchanged. The specialisation accepts
+42 repeated cells with distinct interior nodes and matching seam IDs on
+alternating pairs of neighbouring cells. Setup verifies the complete
+permutation, seam multiplicities and diagonals. Other layouts use the existing
+shared-cell solver. Ordinary CSR systems are unaffected.
+
+Consecutive threads read the same local matrix row for adjacent tiles.
+Interface rows accumulate both tile contributions. The solver packs the
+right-hand side and returns the solution in the original global ordering.
+It uses FP64 Jacobi PCG with the requested tolerance, reuses the last converged
+solution, and combines reductions to transfer two sets of scalars per full
+iteration. Floating-point reduction order can affect the iteration count.
+Check the independently computed residual when comparing implementations.
+
+On a CUDA build run `GARFIELD_TILE_PCG=1 ./Tests/SharedCells.test --cuda`
+from the build directory. Look for `using packed FP64 mirror cells` to confirm
+selection. To compare or roll back, unset the variable before matrix setup.

@@ -77,5 +77,51 @@ int main(int argc, char** argv) {
   EXPECT_FALSE(solver.ComputeSharedCells(4, {0, 5, 2, 4}, c, v, maps));
   EXPECT_FALSE(solver.ComputeSharedCells(4, r, {0, 1, 0, 2}, v, maps));
   EXPECT_FALSE(solver.ComputeSharedCells(4, r, c, {-1., 0., 0., 1.}, maps));
+  // Exercise both mirror seams and the two unpaired outer faces.
+  // With GARFIELD_TILE_PCG=1 and --cuda this selects the packed GPU path.
+  const std::vector<size_t> offsets{0, 3, 6, 9, 9};
+  const std::vector<int> columns{0, 1, 2, 0, 1, 2, 0, 1, 2};
+  const std::vector<double> weights{4., -1., -.5, -1., 3., -.5,
+                                     -.5, -.5, 2.};
+  std::vector<std::vector<int>> tiles;
+  for (int t = 0; t < 42; ++t) {
+    tiles.push_back({t, 42 + t / 2, 63 + (t + 1) / 2, -1});
+  }
+  std::vector<double> exact(85), rhs(85, 0.);
+  for (int i = 0; i < 85; ++i) exact[i] = (i % 13) - 5.;
+  for (const auto& tile : tiles) {
+    for (int i = 0; i < 3; ++i) {
+      for (int j = 0; j < 3; ++j) {
+        rhs[tile[i]] += weights[3 * i + j] * exact[tile[j]];
+      }
+    }
+  }
+  EXPECT_TRUE(solver.ComputeSharedCells(85, offsets, columns, weights, tiles));
+  check(rhs, exact);
+  if (gpu) {
+    EXPECT_TRUE(solver.Solve(rhs, x));
+    unsigned int it = 1;
+    double rel = -1.;
+    EXPECT_TRUE(solver.GetLastCudaSolveStats(it, rel));
+    EXPECT_EQUAL(it, 0u);
+    EXPECT_LE(rel, 1.e-12);
+  }
+  for (auto& xval : exact) xval *= -2.;
+  for (auto& bval : rhs) bval *= -2.;
+  check(rhs, exact);
+  check(std::vector<double>(85), std::vector<double>(85));
+  // Same number of cells and unknowns, but irregular seam sharing. The
+  // generic solver must still work when only one tile changes orientation.
+  std::swap(tiles[3][1], tiles[3][2]);
+  rhs.assign(85, 0.);
+  for (const auto& tile : tiles) {
+    for (int i = 0; i < 3; ++i) {
+      for (int j = 0; j < 3; ++j) {
+        rhs[tile[i]] += weights[3 * i + j] * exact[tile[j]];
+      }
+    }
+  }
+  EXPECT_TRUE(solver.ComputeSharedCells(85, offsets, columns, weights, tiles));
+  check(rhs, exact);
   return TEST_SUMMARY("SharedCells.test");
 }
