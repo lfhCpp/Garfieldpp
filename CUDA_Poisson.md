@@ -277,3 +277,25 @@ int main() {
 With tests enabled, run `ctest --test-dir build-cuda -R SharedCells`
 for the CPU path. On a CUDA host run
 `./build-cuda/Tests/SharedCells.test --cuda` for the GPU path.
+
+## CUDA solve diagnostics
+
+After a successful CUDA `Solve`, read the iteration count and relative
+residual for that right-hand side. Both ordinary CSR and shared-cell
+systems support this call.
+
+```cpp
+unsigned int iterations = 0;
+double residual = 0.;
+if (solver.GetLastCudaSolveStats(iterations, residual)) {
+  std::cout << iterations << " iterations, relative residual " << residual
+            << std::endl;
+}
+```
+
+Include `<iostream>` for the example. The reported residual is the PCG
+residual norm divided by the right-hand side norm. A zero right-hand side
+reports zero iterations and zero residual. A converged warm start can also
+report zero iterations. The getter returns false and leaves both outputs
+unchanged before a solve, after a failed solve, after matrix setup, or
+after a CPU solve.

@@ -210,6 +210,9 @@ class SparseSPDSolver {
   /// preconditioned conjugate-gradient run (iterative mode).
   bool Solve(const std::vector<double>& b, std::vector<double>& x) const;
 
+  /// Read diagnostics from the last successful CUDA solve.
+  bool GetLastCudaSolveStats(unsigned int& iterations, double& residual) const;
+
   /// Size limit (number of unknowns) up to which the direct solver
   /// is used in automatic mode. The default (100k) suits 2D and
   /// stencil-like matrices; for 3D FEM matrices, where the fill-in

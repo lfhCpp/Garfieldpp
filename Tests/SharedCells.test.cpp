@@ -18,15 +18,39 @@ int main(int argc, char** argv) {
   const std::vector<double> v{2., -1., -1., 3.};
   const std::vector<std::vector<int>> maps{
       {0, -1, 1}, {2, -1, 1}, {1, -1, 3}};
+  auto noStats = [&]() {
+    unsigned int iterations = 123;
+    double residual = -1.;
+    EXPECT_FALSE(solver.GetLastCudaSolveStats(iterations, residual));
+    EXPECT_EQUAL(iterations, 123u);
+    EXPECT_EQUAL(residual, -1.);
+  };
+  noStats();
   auto check = [&](const std::vector<double>& rhs,
                    const std::vector<double>& expected) {
     std::vector<double> x;
     if (!EXPECT_TRUE(solver.Solve(rhs, x))) return;
+    if (gpu) {
+      unsigned int iterations = 0;
+      double residual = -1.;
+      EXPECT_TRUE(solver.GetLastCudaSolveStats(iterations, residual));
+      EXPECT_GE(residual, 0.);
+      EXPECT_LE(residual, 1.e-12);
+      if (rhs == std::vector<double>(rhs.size(), 0.)) {
+        EXPECT_EQUAL(iterations, 0u);
+        EXPECT_EQUAL(residual, 0.);
+      } else {
+        EXPECT_GT(iterations, 0u);
+      }
+    } else {
+      noStats();
+    }
     if (!EXPECT_EQUAL(x.size(), expected.size())) return;
     for (size_t i = 0; i < x.size(); ++i)
       EXPECT_NEAR(x[i], expected[i], 1.e-10);
   };
   EXPECT_TRUE(solver.ComputeSharedCells(4, r, c, v, maps));
+  noStats();
   // Global diagonal (2,8,2,3), off-diagonals -1 on the three edges.
   check({0., 8., 4., 10.}, {1., 2., 3., 4.});
   check({-5., 27., -3., -9.}, {-1., 3., 0., -2.});
@@ -34,12 +58,15 @@ int main(int argc, char** argv) {
   check({0., 8., 4., 10.}, {1., 2., 3., 4.});
 
   EXPECT_TRUE(solver.Compute(2, {0, 2, 4}, {0, 1, 0, 1}, v));
+  noStats();
   check({0., 5.}, {1., 2.});
   EXPECT_TRUE(solver.ComputeSharedCells(4, r, c, v, maps));
+  noStats();
   check({0., 8., 4., 10.}, {1., 2., 3., 4.});
 
   std::vector<double> x;
   EXPECT_FALSE(solver.Solve({1.}, x));
+  noStats();
   EXPECT_FALSE(solver.ComputeSharedCells(5, r, c, v, maps));
   EXPECT_FALSE(solver.Solve({1., 2., 3., 4.}, x));
   EXPECT_FALSE(solver.ComputeSharedCells(4, r, c, v, {}));

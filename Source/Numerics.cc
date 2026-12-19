@@ -1337,6 +1337,9 @@ struct SparseSPDSolver::Impl {
 #ifdef USEGPU
   bool useCuda = false;
   std::unique_ptr<CudaSparsePcg> cuda;
+  bool haveStats = false;
+  unsigned int iterations = 0;
+  double residual = 0.;
 #endif
   size_t n = 0;
 };
@@ -1349,6 +1352,7 @@ bool SparseSPDSolver::Compute(const size_t n,
   m_impl->n = 0;
 #ifdef USEGPU
   m_impl->useCuda = false;
+  m_impl->haveStats = false;
   m_impl->cuda.reset();
 #endif
   if (m_useCuda) {
@@ -1412,6 +1416,9 @@ bool SparseSPDSolver::Compute(const size_t n,
 
 bool SparseSPDSolver::Solve(const std::vector<double>& b,
                             std::vector<double>& x) const {
+#ifdef USEGPU
+  m_impl->haveStats = false;
+#endif
   if (m_impl->n == 0 || b.size() != m_impl->n) {
     std::cerr << "LinAlg::SparseSPDSolver::Solve: Solver not ready.\n";
     return false;
@@ -1421,10 +1428,9 @@ bool SparseSPDSolver::Solve(const std::vector<double>& b,
   }
 #ifdef USEGPU
   if (m_impl->useCuda) {
-    unsigned int iterations = 0;
-    double residual = 0.;
-    return m_impl->cuda->Solve(b, x, m_tolerance, m_nMaxIterations,
-                               iterations, residual);
+    m_impl->haveStats = m_impl->cuda->Solve(
+        b, x, m_tolerance, m_nMaxIterations, m_impl->iterations, m_impl->residual);
+    return m_impl->haveStats;
   }
 #endif
   const Eigen::Map<const Eigen::VectorXd> bv(b.data(), b.size());
@@ -1543,6 +1549,9 @@ struct SparseSPDSolver::Impl {
 #ifdef USEGPU
   bool useCuda = false;
   std::unique_ptr<CudaSparsePcg> cuda;
+  bool haveStats = false;
+  unsigned int iterations = 0;
+  double residual = 0.;
 #endif
   /// y = A x
   void Multiply(const std::vector<double>& x, std::vector<double>& y) const {
@@ -1585,6 +1594,7 @@ bool SparseSPDSolver::Compute(const size_t n,
   m_impl->n = 0;
 #ifdef USEGPU
   m_impl->useCuda = false;
+  m_impl->haveStats = false;
   m_impl->cuda.reset();
 #endif
   if (m_useCuda) {
@@ -1617,6 +1627,9 @@ bool SparseSPDSolver::Compute(const size_t n,
 
 bool SparseSPDSolver::Solve(const std::vector<double>& b,
                             std::vector<double>& x) const {
+#ifdef USEGPU
+  m_impl->haveStats = false;
+#endif
   const size_t n = m_impl->n;
   if (n == 0 || b.size() != n) {
     std::cerr << "LinAlg::SparseSPDSolver::Solve: Solver not ready.\n";
@@ -1627,10 +1640,9 @@ bool SparseSPDSolver::Solve(const std::vector<double>& b,
   }
 #ifdef USEGPU
   if (m_impl->useCuda) {
-    unsigned int iterations = 0;
-    double residual = 0.;
-    return m_impl->cuda->Solve(b, x, m_tolerance, m_nMaxIterations,
-                               iterations, residual);
+    m_impl->haveStats = m_impl->cuda->Solve(
+        b, x, m_tolerance, m_nMaxIterations, m_impl->iterations, m_impl->residual);
+    return m_impl->haveStats;
   }
 #endif
   return SolvePcg(*m_impl, b, x, m_tolerance, m_nMaxIterations);
@@ -1692,6 +1704,20 @@ bool InvertComplex(std::vector<std::vector<std::complex<double> > >& a) {
 }
 
 #endif
+
+bool SparseSPDSolver::GetLastCudaSolveStats(unsigned int& iterations,
+                                             double& residual) const {
+#ifdef USEGPU
+  if (!m_impl->haveStats) return false;
+  iterations = m_impl->iterations;
+  residual = m_impl->residual;
+  return true;
+#else
+  (void)iterations;
+  (void)residual;
+  return false;
+#endif
+}
 
 bool SparseSPDSolver::ComputeSharedCells(
     const size_t n, const std::vector<size_t>& rowStart,
