@@ -302,21 +302,36 @@ after a CPU solve.
 
 ### Packed mirror cells (opt-in)
 
-Set `GARFIELD_TILE_PCG=1` before calling `ComputeSharedCells` to try the
-packed CUDA solver. The default path is unchanged. The specialisation accepts
-42 repeated cells with distinct interior nodes and matching seam IDs on
-alternating pairs of neighbouring cells. Setup verifies the complete
-permutation, seam multiplicities and diagonals. Other layouts use the existing
-shared-cell solver. Ordinary CSR systems are unaffected.
+Set `GARFIELD_TILE_PCG=1` before calling `ComputeSharedCells`. The solver
+infers the number of copies from the cell maps. It accepts any positive
+count within the matrix index and memory limits. Local nodes must be
+distinct across copies or shared on alternating seams (0,1), (2,3), ...
+or (1,2), (3,4), ... . Unpaired end nodes contribute once. Setup checks
+the permutation, seam multiplicities and diagonals. Incompatible layouts
+use the existing shared-cell solver. Ordinary CSR systems are unaffected.
 
-Consecutive threads read the same local matrix row for adjacent tiles.
-Interface rows accumulate both tile contributions. The solver packs the
-right-hand side and returns the solution in the original global ordering.
-It uses FP64 Jacobi PCG with the requested tolerance, reuses the last converged
-solution, and combines reductions to transfer two sets of scalars per full
-iteration. Floating-point reduction order can affect the iteration count.
-Check the independently computed residual when comparing implementations.
+Consecutive threads read one local matrix row for adjacent copies.
+The solver packs the right-hand side and returns the solution in global
+order. FP64 PCG reuses the last converged solution and the requested
+tolerance. Check the independently computed residual when comparing runs.
 
-On a CUDA build run `GARFIELD_TILE_PCG=1 ./Tests/SharedCells.test --cuda`
-from the build directory. Look for `using packed FP64 mirror cells` to confirm
-selection. To compare or roll back, unset the variable before matrix setup.
+### Optional additive algebraic multigrid
+
+Also set `GARFIELD_TILE_MG=1` to replace Jacobi on the packed path.
+Setup builds up to 12 coarse levels on the CPU. Each interpolation row
+uses a seed or up to three strongly coupled seeds of the same seam class.
+Restriction is the transpose of interpolation. The local Galerkin products
+supply coarse diagonals, with shared nodes counted according to multiplicity.
+The GPU applies the fine inverse diagonal plus the prolongated inverse
+diagonals of all coarse levels. The fine term is positive definite and
+each correction is positive semidefinite. No coarse direct solve is needed.
+The hierarchy is reused for successive right-hand sides.
+
+If no suitable hierarchy can be built, packed PCG retains Jacobi.
+Additional storage and transfer kernels can outweigh iteration savings.
+Unset `GARFIELD_TILE_MG` for Jacobi or both variables for the original path
+before matrix setup. The setup messages `using packed FP64 mirror cells`
+and `additive AMG with ... coarse levels` confirm each selection.
+
+Run `ctest -R 'Mirror(Layout|Pcg)[.]test' --output-on-failure` from the
+build directory. MirrorPcg requires a CUDA build and a GPU.

@@ -12,29 +12,33 @@ using Garfield::Numerics::LinAlg::SharedCellMatrix;
 // Pack consecutive global unknowns for all mirror copies of one local node.
 // Interior rows: T distinct unknowns. At the two types of interfaces share
 // (0,1),(2,3)... or (1,2),(3,4)... respectively. The outer faces stay single.
-template <int T>
+template <int Fixed = 0>
 struct Layout {
-  static_assert(T >= 4 && T % 2 == 0);
+  int count = Fixed;
   int interior = 0, paired = 0, outer = 0;
   std::vector<int> perm, offsets, cols;
   std::vector<double> values, diagonal;
   bool build(const SharedCellMatrix& m) {
     const int w = m.width;
-    if (w <= 0 || m.ids.size() != size_t(T) * w ||
-        m.head.size() > size_t(INT_MAX / 4))
+    if (w <= 0 || m.ids.empty() || m.ids.size() > INT_MAX || m.ids.size() % w ||
+        !perm.empty())
+      return false;
+    count = int(m.ids.size() / w);
+    const int T = count;
+    if ((Fixed && T != Fixed) || m.head.size() > size_t(INT_MAX / 4))
       return false;
     std::vector<int> rows[3], code(w, -1);
     for (int j = 0; j < w; ++j) {
       if (m.ids[j] < 0) continue;
-      int kind = m.ids[j] == m.ids[w + j]           ? 1
-                 : m.ids[w + j] == m.ids[2 * w + j] ? 2
-                                                    : 0;
+      int kind = T > 1 && m.ids[j] == m.ids[w + j]           ? 1
+                 : T > 2 && m.ids[w + j] == m.ids[2 * w + j] ? 2
+                                                             : 0;
       rows[kind].push_back(j);
     }
     interior = rows[0].size();
     paired = rows[1].size();
     outer = rows[2].size();
-    if (size_t(interior) * T + size_t(paired) * (T / 2) +
+    if (size_t(interior) * T + size_t(paired) * ((T + 1) / 2) +
             size_t(outer) * (T / 2 + 1) !=
         m.head.size())
       return false;
@@ -65,10 +69,10 @@ struct Layout {
         }
         diagonal.push_back(m.diagonal[perm[base]] / (type == 1 ? 2. : 1.));
         for (int i = base; i < int(perm.size()); i++) {
-          int factor =
-              !type || (type == 2 && (i == base || i == int(perm.size()) - 1))
-                  ? 1
-                  : 2;
+          const bool single =
+              (type == 2 && i == base) ||
+              (i == int(perm.size()) - 1 && (T % 2 == (type == 1)));
+          int factor = !type || single ? 1 : 2;
           if (m.diagonal[perm[i]] != factor * diagonal.back()) return false;
         }
       }
@@ -104,17 +108,20 @@ struct Layout {
 #else
 #define TILE_HD
 #endif
-template <int T>
+template <int Fixed = 0>
 struct View {
   int interior, paired;
   const int *offsets, *cols;
   const double *values, *diag;
+  int count = Fixed;
+  TILE_HD int tiles() const { return Fixed ? Fixed : count; }
   TILE_HD static int address(int key, int tile) {
     // Low bits 00,10,11 encode direct, paired, and shifted pairs.
     return (key >> 2) + ((tile + (key & 1)) >> ((key >> 1) & 1));
   }
   template <bool seam>
   TILE_HD void decode(int i, int& row, int& t, int& copies) const {
+    const int T = tiles();
     if (!seam) {
       row = i / T;
       t = i % T;
@@ -122,16 +129,16 @@ struct View {
       return;
     }
     int k = i - interior * T;
-    if (k < paired * (T / 2)) {
-      row = interior + k / (T / 2);
-      t = 2 * (k % (T / 2));
-      copies = 2;
+    if (k < paired * ((T + 1) / 2)) {
+      row = interior + k / ((T + 1) / 2);
+      t = 2 * (k % ((T + 1) / 2));
+      copies = t + 1 < T ? 2 : 1;
     } else {
-      k -= paired * (T / 2);
+      k -= paired * ((T + 1) / 2);
       row = interior + paired + k / (T / 2 + 1);
       int v = k % (T / 2 + 1);
       t = v ? 2 * v - 1 : 0;
-      copies = (v == 0 || v == T / 2) ? 1 : 2;
+      copies = (v == 0 || t + 1 == T) ? 1 : 2;
     }
   }
   template <bool seam>
@@ -151,7 +158,7 @@ struct View {
     return sum;
   }
   TILE_HD double diagonal(int i) const {
-    if (i < interior * T) return diag[i / T];
+    if (i < interior * tiles()) return diag[i / tiles()];
     int row, t, copies;
     decode<true>(i, row, t, copies);
     return diag[row] * copies;

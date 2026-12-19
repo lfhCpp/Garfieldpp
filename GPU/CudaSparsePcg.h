@@ -12,7 +12,8 @@ namespace LinAlg {
 struct SharedCellMatrix;
 
 /// GPU conjugate-gradient solver for a CSR SPD matrix with Jacobi
-/// preconditioning. The matrix and work vectors remain on the device
+/// preconditioning or optional additive AMG for packed mirror cells.
+/// The matrix and work vectors remain on the device
 /// between right-hand-side solves.
 class CudaSparsePcg {
  public:

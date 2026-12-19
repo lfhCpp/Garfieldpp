@@ -58,6 +58,8 @@ garfield_add_test(Exceptions.test SOURCE Exceptions.test.cpp
                   LABELS "quick;unit")
 garfield_add_test(Numerics.test SOURCE Numerics.test.cpp LABELS "quick;unit")
 garfield_add_test(SharedCells.test SOURCE SharedCells.test.cpp LABELS "quick;unit")
+garfield_add_test(MirrorLayout.test SOURCE MirrorLayout.test.cpp LABELS "quick;unit")
+target_include_directories(MirrorLayout.test PRIVATE ${PROJECT_SOURCE_DIR}/Source)
 garfield_add_test(MicroscopicBatch.test SOURCE MicroscopicBatch.test.cpp LABELS "quick;physics")
 garfield_add_test(MicroscopicCascade.test SOURCE MicroscopicCascade.test.cpp LABELS "quick;physics"
                   ENVIRONMENT "GARFIELD_INSTALL=${_datadir};OMP_NUM_THREADS=4")
@@ -178,6 +180,9 @@ else()
 endif()
 
 if(GARFIELD_WITH_CUDA)
+  garfield_add_test(MirrorPcg.test SOURCE MirrorPcg.test.cpp LABELS "cuda;unit"
+                    ENVIRONMENT "GARFIELD_TILE_PCG=1" "GARFIELD_TILE_MG=1")
+  target_include_directories(MirrorPcg.test PRIVATE ${PROJECT_SOURCE_DIR}/Source)
   # Not labelled "quick": needs a GPU, which the CI test job does not have.
   garfield_add_test(VectorCuda.test SOURCE VectorCuda.test.cu
                     LABELS "cuda;unit")

@@ -235,8 +235,7 @@ bool CudaSparsePcg::ComputeSharedCells(const SharedCellMatrix& matrix) {
   d.n = matrix.head.size();
   d.nBlocks = (d.n + kBlockSize - 1) / kBlockSize;
   const auto* opt = std::getenv("GARFIELD_TILE_PCG");
-  if (opt && std::string(opt) == "1" && matrix.width > 0 &&
-      matrix.ids.size() == size_t(tilepcg::tiles) * matrix.width) {
+  if (opt && std::string(opt) == "1" && matrix.width > 0) {
     try {
       auto candidate = std::make_unique<tilepcg::Solver>();
       if (candidate->setup(matrix)) {
