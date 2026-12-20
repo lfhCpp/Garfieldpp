@@ -58,6 +58,7 @@ garfield_add_test(Exceptions.test SOURCE Exceptions.test.cpp
                   LABELS "quick;unit")
 garfield_add_test(Numerics.test SOURCE Numerics.test.cpp LABELS "quick;unit")
 garfield_add_test(SharedCells.test SOURCE SharedCells.test.cpp LABELS "quick;unit")
+garfield_add_test(SharedDrift.test SOURCE SharedDrift.test.cpp LABELS "quick;unit")
 garfield_add_test(MirrorLayout.test SOURCE MirrorLayout.test.cpp LABELS "quick;unit")
 target_include_directories(MirrorLayout.test PRIVATE ${PROJECT_SOURCE_DIR}/Source)
 garfield_add_test(MicroscopicBatch.test SOURCE MicroscopicBatch.test.cpp LABELS "quick;physics")
@@ -180,6 +181,8 @@ else()
 endif()
 
 if(GARFIELD_WITH_CUDA)
+  add_test(NAME SharedDriftCuda.test COMMAND SharedDrift.test --cuda)
+  set_tests_properties(SharedDriftCuda.test PROPERTIES LABELS "cuda;unit" TIMEOUT 60)
   garfield_add_test(MirrorPcg.test SOURCE MirrorPcg.test.cpp LABELS "cuda;unit"
                     ENVIRONMENT "GARFIELD_TILE_PCG=1" "GARFIELD_TILE_MG=1")
   target_include_directories(MirrorPcg.test PRIVATE ${PROJECT_SOURCE_DIR}/Source)

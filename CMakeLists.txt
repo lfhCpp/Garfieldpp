@@ -232,6 +232,7 @@ add_library(Garfield SHARED
             Source/Numerics.cc
             Source/MicroscopicBatch.cc
             Source/MicroscopicDrift.cc
+            Source/SharedCellDrift.cc
             Source/MicroscopicCascade.cc
             Source/OpticalData.cc
             Source/Polygon.cc
@@ -465,5 +466,6 @@ endif()
 
 install(FILES Include/Garfield/MicroscopicBatch.hh Include/Garfield/MicroscopicBatch.cuh
               Include/Garfield/MicroscopicDrift.hh
+              Include/Garfield/SharedCellDrift.hh Include/Garfield/DeviceMemory.hh
               Include/Garfield/MicroscopicCascade.hh Include/Garfield/MicroscopicCascade.cuh
               Include/Garfield/PenningTransfer.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/Garfield)

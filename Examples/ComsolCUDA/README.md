@@ -62,3 +62,22 @@ GPU 端复用气体碰撞表、二次四面体网格和空间索引，每批开�
 [mirror.cpp](mirror.cpp) 独立验证同一个面电荷问题。它用二维截面的局部刚度矩阵和交替翻转的节点编号拼接三个单元。修改 `copies` 即可改变数量。两端是零法向通量边界，上下板电势修正为零。每个节点的修正都与解析解比较，场修正应为 ±27.1427 V/cm。
 
 主例子的周期配对由 `ComponentPoissonComsol3d` 在组装时完成，使用普通稀疏矩阵。镜像例子使用 `ComputeSharedCells`，启用上述两个环境变量后可在日志看到 `additive AMG` 和 `packed FP64 mirror cells`。这个小网格用于验证接口和数值，不能用来估算大型任务的加速比。
+
+## 多单元电势和级联输运
+
+若每个镜像单元有独立的空间电荷修正，使用 `Garfield/SharedCellDrift.hh`。它适用于矩形气体体积、沿 X 方向镜像拼接、沿 Y 方向周期重复的二次四面体网格，可包含一层平行于 Y 轴的等距栅丝。端面和栅丝对光子不透明。普通单元的 COMSOL 电场仍可直接传给 `MicroscopicDrift`。
+
+下面假设已有 `MirrorMesh mesh`、单元偏压电势 `bias`、共享节点修正电势 `delta` 和初始轨迹 `seeds`。
+
+```cpp
+using Drift = Garfield::SharedCellDrift;
+Drift drift(gas, std::move(mesh), Drift::Mode::Cascade);
+drift.SetUseCuda(true);
+drift.UpdateField(bias, delta);
+auto tracks = drift.Transport(seeds);
+```
+
+- `mesh.geometry` 使用 cm，局部 x、y 从零起算。每列宽度和每层高度均为 `pitch`，`xMax = columns * pitch`。Y 方向可用一层镜像复用或两层独立修正。无栅丝时设 `wireRadius = 0`。
+- `nodes` 和 `tet` 为单个局部网格，节点采用 Garfield 顺序，邻居编号缺失时填 −1。`tree` 是气体单元的前序包围盒树，内部节点的 `element` 为 −1，`skip` 指向子树结束后的下标。`map` 按层、列、局部节点依次展开，与 `ComputeSharedCells` 使用相同的自由度编号。固定节点填 −1。
+- `bias` 长度等于单元节点数，`delta` 长度等于全局自由度数，单位均为 V。每个快照调用一次 `UpdateField`。气体表和网格在多次调用之间保留。切换到 CPU 时仍使用当前快照。
+- 只漂移初级电子时选 `Mode::Primary`，调用 `drift.DriftElectrons(electrons, end)`。完整级联使用 `Mode::Cascade`、`MicroscopicCascade::Tracks` 和 `Transport`。两个模式使用的碰撞表配置不同。
