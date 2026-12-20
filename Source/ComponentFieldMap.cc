@@ -822,7 +822,7 @@ bool ComponentFieldMap::GetElementNodes(const size_t i,
                                         std::vector<size_t>& nodes, bool allNodes) const {
   if (i >= m_elements.size()) throw Exception("Index out of range");
   const auto& element = m_elements[i];
-  size_t nNodes = 8;        // corner + midpoint nodes
+  size_t nNodes = m_elementType == ElementType::CurvedTetrahedron ? 10 : 8;
   if(!allNodes) nNodes = 4; // only corner nodes
   if (m_elementType == ElementType::LinearTetrahedron) {
     nNodes = 4;

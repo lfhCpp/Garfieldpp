@@ -231,6 +231,7 @@ add_library(Garfield SHARED
             Source/NeBemInterface.cpp
             Source/Numerics.cc
             Source/MicroscopicBatch.cc
+            Source/MicroscopicDrift.cc
             Source/MicroscopicCascade.cc
             Source/OpticalData.cc
             Source/Polygon.cc
@@ -463,5 +464,6 @@ if(GARFIELD_WITH_TESTS)
 endif()
 
 install(FILES Include/Garfield/MicroscopicBatch.hh Include/Garfield/MicroscopicBatch.cuh
+              Include/Garfield/MicroscopicDrift.hh
               Include/Garfield/MicroscopicCascade.hh Include/Garfield/MicroscopicCascade.cuh
               Include/Garfield/PenningTransfer.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/Garfield)

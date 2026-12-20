@@ -1,5 +1,6 @@
 if(GARFIELD_WITH_CUDA)
 add_library(GarfieldGPU STATIC CudaSparsePcg.cu
+                               DeviceDrift.cu
                                AvalancheMicroscopicGPU.cu
                                GPUFunctions.cu
                                RandomEngineGPU.cu
