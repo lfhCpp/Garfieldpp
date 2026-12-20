@@ -14,6 +14,12 @@ add_subdirectory(Bichsel)
 add_subdirectory(CCE)
 # --- Comsol
 add_subdirectory(Comsol)
+if(GARFIELD_WITH_CUDA)
+  if(GARFIELD_WITH_TESTS)
+    enable_testing()
+  endif()
+  add_subdirectory(ComsolCUDA)
+endif()
 # --- CST
 add_subdirectory(CST)
 # --- Degrade

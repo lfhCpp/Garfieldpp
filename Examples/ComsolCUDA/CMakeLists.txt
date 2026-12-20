@@ -1,0 +1,23 @@
+cmake_minimum_required(VERSION 3.18)
+project(ComsolCUDA LANGUAGES CXX CUDA)
+if(NOT TARGET Garfield::Garfield)
+  find_package(Garfield REQUIRED)
+endif()
+
+add_executable(comsol_cuda drift.cu)
+target_link_libraries(comsol_cuda PRIVATE Garfield::Garfield)
+target_compile_features(comsol_cuda PRIVATE cuda_std_17)
+foreach(file mesh.mphtxt dielectrics.dat field.txt anode.txt)
+  configure_file(${file} ${file} COPYONLY)
+endforeach()
+
+add_executable(comsol_mirror mirror.cpp)
+target_link_libraries(comsol_mirror PRIVATE Garfield::Garfield)
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR OR GARFIELD_WITH_TESTS)
+  enable_testing()
+  add_test(NAME ComsolDriftCUDA COMMAND comsol_cuda)
+  add_test(NAME ComsolMirrorCUDA COMMAND comsol_mirror)
+  set_tests_properties(ComsolDriftCUDA ComsolMirrorCUDA PROPERTIES LABELS "cuda;physics")
+  set_tests_properties(ComsolMirrorCUDA PROPERTIES
+    ENVIRONMENT "GARFIELD_TILE_PCG=1;GARFIELD_TILE_MG=1")
+endif()
